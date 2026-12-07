@@ -24,9 +24,9 @@ def test_pipeline_runs_end_to_end_on_cpu(tmp_path, monkeypatch):
     from rl_strategy.training import train_grpo, train_sft_control, train_warm_sft
 
     monkeypatch.chdir(tmp_path)
-    exp = build_experiment("easy")
+    exp = build_experiment("L1")
     write_experiment(exp, "data")
-    d = os.path.join("data", "easy")
+    d = os.path.join("data", "L1")
 
     warm = train_warm_sft(os.path.join(d, "sft_warm_A70.jsonl"), os.path.join("runs", "sft", "A70"),
                           model_id=TINY, max_steps=2, cpu=True)
@@ -59,7 +59,7 @@ def test_pipeline_runs_end_to_end_on_cpu(tmp_path, monkeypatch):
             c, crec = task_conflict(model, tok, conflict, n=2, device="cpu", batch_prompts=4)
             a, _ = task_agree(model, tok, agree, n=2, device="cpu", batch_prompts=4)
             lp, _ = task_logprob(model, tok, conflict, agree, device="cpu", batch_size=4)
-            rw, _ = task_reward(model, tok, calib, n=8, device="cpu", batch_prompts=2, label="easy")
+            rw, _ = task_reward(model, tok, calib, n=8, device="cpu", batch_prompts=2, label="L1")
         assert c["n"] == 12 and len(crec) == 12
         assert 0.0 <= a["format_parse_rate"] <= 1.0
         assert lp["conflict"]["n"] == 6 and lp["conflict"]["equal_length_fraction"] == 1.0

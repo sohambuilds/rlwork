@@ -1,11 +1,11 @@
 """Apply the pilot's gates. Prints a table and a recommendation; a human confirms.
 
 Difficulty (one COMMON difficulty for every model that will start RL):
-    python scripts/choose.py difficulty results/reward_check/base.json
-    python scripts/choose.py difficulty results/reward_check/medium_A70.json results/reward_check/medium_B70.json
+    uv run python scripts/choose.py difficulty results/reward_check/base.json
+    uv run python scripts/choose.py difficulty results/reward_check/L3_A70.json results/reward_check/L3_B70.json
 
 Warm starts (weakest mirrored mixture that passes every gate):
-    python scripts/choose.py starts --difficulty medium
+    uv run python scripts/choose.py starts --difficulty L3
 """
 
 import argparse

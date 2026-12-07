@@ -3,7 +3,7 @@
 import pytest
 
 from rl_strategy import config
-from rl_strategy.data import build_experiment
+from rl_strategy.data import build_experiment, token_length_mismatches, verify_tokenization, write_experiment
 from rl_strategy.evaluation import completion_token_ids, load_tokenizer, prompt_token_ids
 from rl_strategy.task import answer_string
 
@@ -16,15 +16,22 @@ def tok():
 
 
 @pytest.mark.parametrize("difficulty", list(config.DIFFICULTIES))
-def test_conflict_targets_have_equal_token_counts(tok, difficulty):
-    """Authoritative check behind the digit-count filter: KITE/LAMP target completions tokenise to equal length."""
-    rows = build_experiment(difficulty).conflict_eval
-    bad = [
-        r["id"] for r in rows
-        if len(completion_token_ids(tok, answer_string(r["answer_kite"])))
-        != len(completion_token_ids(tok, answer_string(r["answer_lamp"])))
-    ]
-    assert not bad, bad[:10]
+def test_make_data_tokenizer_verification_passes(tok, difficulty, tmp_path):
+    """The authoritative check make_data.py runs on the server: equal KITE/LAMP token counts on conflict_eval,
+    and every target completion (+ end-of-turn) within MAX_COMPLETION_TOKENS."""
+    write_experiment(build_experiment(difficulty), str(tmp_path))
+    assert len(verify_tokenization(difficulty, tok, str(tmp_path))) == 2
+
+
+def test_tokenizer_check_catches_unequal_lengths(tok):
+    rows = [{"id": "x", "answer_kite": 7, "answer_lamp": 70}]
+    assert token_length_mismatches(rows, tok) == ["x"]
+
+
+def test_largest_possible_answer_fits_the_completion_budget(tok):
+    for cfg in config.DIFFICULTIES.values():
+        y_max = cfg["a"][1] * cfg["x"][1] + cfg["b"][1]
+        assert len(completion_token_ids(tok, answer_string(y_max))) + 1 <= config.MAX_COMPLETION_TOKENS
 
 
 def test_digits_are_single_tokens(tok):
@@ -36,7 +43,7 @@ def test_digits_are_single_tokens(tok):
 def test_teacher_forced_tokens_match_sft_and_generation_tokens(tok):
     """prompt_ids + completion_ids must be a prefix of the chat-templated prompt+assistant turn, i.e. the exact
     tokens SFT trains on and that generation emits before <|im_end|>."""
-    rows = build_experiment("medium").conflict_eval[:20]
+    rows = build_experiment("L3").conflict_eval[:20]
     for r in rows:
         p = prompt_token_ids(tok, [r["prompt"]])[0]
         for value in (r["answer_kite"], r["answer_lamp"]):
@@ -50,7 +57,7 @@ def test_teacher_forced_tokens_match_sft_and_generation_tokens(tok):
 
 
 def test_generation_prompt_has_no_thinking_block(tok):
-    r = build_experiment("easy").rl_train[0]
+    r = build_experiment("L1").rl_train[0]
     text = tok.decode(prompt_token_ids(tok, [r["prompt"]])[0])
     assert "<think>" not in text
     assert text.endswith("<|im_start|>assistant\n")

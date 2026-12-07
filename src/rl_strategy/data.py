@@ -60,19 +60,19 @@ def make_row(
     equal_length: bool = False,
 ) -> dict:
     cfg = config.DIFFICULTIES[difficulty]
-    p = cfg["p"]
+    (x_lo, x_hi), (a_lo, a_hi), (b_lo, b_hi) = cfg["x"], cfg["a"], cfg["b"]
     while True:
-        a = rng.randint(cfg["a_min"], cfg["a_max"])
-        b = rng.randint(0, p - 1)
-        kite = rng.randint(0, p - 1)
+        a = rng.randint(a_lo, a_hi)
+        b = rng.randint(b_lo, b_hi)
+        kite = rng.randint(x_lo, x_hi)
         if conflict:
-            lamp = rng.randint(0, p - 2)
+            lamp = rng.randint(x_lo, x_hi - 1)
             if lamp >= kite:
                 lamp += 1
         else:
             lamp = kite
-        answer_kite = transform(kite, a, b, p)
-        answer_lamp = transform(lamp, a, b, p)
+        answer_kite = transform(kite, a, b)
+        answer_lamp = transform(lamp, a, b)
         if equal_length and len(str(answer_kite)) != len(str(answer_lamp)):
             continue
         break
@@ -81,13 +81,12 @@ def make_row(
         "id": idx,
         "difficulty": difficulty,
         "prompt": [
-            {"role": "user", "content": make_prompt(kite, lamp, a, b, p, order)}
+            {"role": "user", "content": make_prompt(kite, lamp, a, b, order)}
         ],
         "kite": kite,
         "lamp": lamp,
         "a": a,
         "b": b,
-        "p": p,
         "order": order,
         "answer_kite": answer_kite,
         "answer_lamp": answer_lamp,
@@ -99,7 +98,7 @@ def make_row(
 def task_key(row: dict) -> tuple:
     """Order-insensitive identity: (KITE=3, LAMP=7) and (KITE=7, LAMP=3) count as the same task."""
     lo, hi = sorted((row["kite"], row["lamp"]))
-    return (lo, hi, row["a"], row["b"], row["p"])
+    return (lo, hi, row["a"], row["b"])
 
 
 def make_unique(
@@ -465,6 +464,45 @@ def verify_experiment_files(difficulty: str, root: str = "data") -> list[str]:
         "exact KITE fraction within each cue order, nested KITE sets (N50 < A55 < ... < A90)"
     )
     return passed
+
+
+def _answer_len(tokenizer, value: int) -> int:
+    from .task import answer_string
+
+    return len(tokenizer(answer_string(value), add_special_tokens=False)["input_ids"])
+
+
+def token_length_mismatches(rows: list[dict], tokenizer) -> list[str]:
+    """AUTHORITATIVE equal-length check (digit-count equality is only the generation-time pre-filter):
+    ids of conflict rows whose KITE and LAMP target completions tokenise to different lengths."""
+    return [r["id"] for r in rows
+            if _answer_len(tokenizer, r["answer_kite"]) != _answer_len(tokenizer, r["answer_lamp"])]
+
+
+def completion_budget_violations(rows: list[dict], tokenizer) -> list[str]:
+    """ids of rows whose target completion (+1 end-of-turn token) exceeds MAX_COMPLETION_TOKENS."""
+    bad = []
+    for r in rows:
+        values = {r["answer_kite"], r["answer_lamp"]}
+        if any(_answer_len(tokenizer, v) + 1 > config.MAX_COMPLETION_TOKENS for v in values):
+            bad.append(r["id"])
+    return bad
+
+
+def verify_tokenization(difficulty: str, tokenizer, root: str = "data") -> list[str]:
+    d = experiment_dir(difficulty, root)
+    conflict = read_jsonl(os.path.join(d, "conflict_eval.jsonl"))
+    bad = token_length_mismatches(conflict, tokenizer)
+    _check(not bad, f"conflict_eval: KITE/LAMP targets differ in token count for {bad[:10]}")
+    rows = []
+    for name in ("rl_train", "agree_eval", "conflict_eval", "warm_pool", "warm_anchors"):
+        rows += read_jsonl(os.path.join(d, f"{name}.jsonl"))
+    over = completion_budget_violations(rows, tokenizer)
+    _check(not over, f"target completions exceed {config.MAX_COMPLETION_TOKENS} tokens: {over[:10]}")
+    return [
+        "tokenizer: every conflict_eval KITE/LAMP target pair has equal token count (authoritative check)",
+        f"tokenizer: every target completion fits in {config.MAX_COMPLETION_TOKENS} tokens incl. end-of-turn",
+    ]
 
 
 def build_calibration(difficulty: str) -> list[dict]:

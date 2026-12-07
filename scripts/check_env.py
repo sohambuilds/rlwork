@@ -1,7 +1,7 @@
 """Environment check. Run from the repo root on the server before anything else.
 
-    python scripts/check_env.py               # versions, CUDA, GPUs, config construction, tokenizer
-    python scripts/check_env.py --load-model  # also load Qwen on cuda:0 and run one forward pass
+    uv run python scripts/check_env.py               # versions, CUDA, GPUs, config construction, tokenizer
+    uv run python scripts/check_env.py --load-model  # also load Qwen on cuda:0 and run one forward pass
 """
 
 import argparse
@@ -65,7 +65,7 @@ def main():
     from rl_strategy.task import answer_string
 
     tok = load_tokenizer()
-    row = build_calibration("medium")[0]
+    row = build_calibration("L3")[0]
     ids = prompt_token_ids(tok, [row["prompt"]])[0]
     print("rendered prompt tail:", repr(tok.decode(ids[-12:])))
     print("answer tokens:", [tok.decode([t]) for t in completion_token_ids(tok, answer_string(row["target"]))])

@@ -1,6 +1,6 @@
 """Freeze record written immediately before the RL / control runs. Run from the repo root.
 
-    python scripts/write_manifest.py --difficulty medium
+    uv run python scripts/write_manifest.py --difficulty L3
 
 Reads results/<d>/selected_starts.json, refuses a dirty git tree (tracked files), and records
 data hashes, uv.lock hash, package versions, GPU inventory and the frozen config.
@@ -36,6 +36,9 @@ def main():
 
     sel = read_json(os.path.join("results", args.difficulty, "selected_starts.json"))
     data_dir = os.path.join("data", args.difficulty)
+    if not read_json(os.path.join(data_dir, "data_meta.json")).get("tokenizer_checked"):
+        print("data was generated with --skip-token-check; regenerate it with the tokenizer check first.")
+        sys.exit(1)
     data_hashes = {
         f: sha256_file(os.path.join(data_dir, f)) for f in sorted(os.listdir(data_dir)) if f.endswith(".jsonl")
     }

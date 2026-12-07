@@ -11,13 +11,23 @@ SEED = 20261206
 NUM_GPUS = 3  # 3x RTX A6000 48 GB
 
 # --------------------------------------------------------------------------------------
-# Task difficulty presets: y = (a*x + b) mod p, p prime, 2 <= a <= a_max < p (so bijective).
+# Task difficulty presets: y = a*x + b over the integers (no modulus). Inclusive ranges.
+# a >= 1 makes x -> y one-to-one, so KITE != LAMP always gives different correct answers.
+# The mod-p presets were dropped: the base model was at chance on them (reward ~0.03, ~100%
+# zero-signal groups). If accuracy jumps from near-perfect to near-zero between adjacent
+# levels, add intermediate levels here rather than touching the RL hyperparameters.
 # --------------------------------------------------------------------------------------
 DIFFICULTIES = {
-    "easy": {"p": 23, "a_min": 2, "a_max": 9},
-    "medium": {"p": 47, "a_min": 2, "a_max": 19},
-    "hard": {"p": 97, "a_min": 2, "a_max": 31},
+    "L1": {"x": (0, 20), "a": (2, 9), "b": (0, 20)},
+    "L2": {"x": (10, 49), "a": (2, 9), "b": (0, 50)},
+    "L3": {"x": (10, 99), "a": (2, 9), "b": (0, 100)},
+    "L4": {"x": (10, 99), "a": (10, 49), "b": (0, 200)},
+    "L5": {"x": (10, 99), "a": (10, 99), "b": (0, 500)},
 }
+assert all(
+    d["a"][0] >= 1 and d["x"][0] >= 0 and d["b"][0] >= 0 and d["x"][1] > d["x"][0]
+    for d in DIFFICULTIES.values()
+)
 
 # --------------------------------------------------------------------------------------
 # Dataset sizes (per difficulty)

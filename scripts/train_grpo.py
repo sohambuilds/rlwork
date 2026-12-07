@@ -1,10 +1,10 @@
 """GRPO from a warm-start adapter. Run from the repo root on all 3 GPUs.
 
-    CUDA_VISIBLE_DEVICES=0,1,2 torchrun --standalone --nproc_per_node=3 scripts/train_grpo.py \
-        --difficulty medium --adapter runs/medium/sft/A70/final --output runs/medium/grpo_A
+    CUDA_VISIBLE_DEVICES=0,1,2 uv run torchrun --standalone --nproc_per_node=3 scripts/train_grpo.py \
+        --difficulty L3 --adapter runs/L3/sft/A70/final --output runs/L3/grpo_A
 
 Memory smoke test (2 optimiser steps, same configuration):
-    ... --output runs/medium/smoke_grpo --max-steps 2
+    ... --output runs/L3/smoke_grpo --max-steps 2
 """
 
 import argparse

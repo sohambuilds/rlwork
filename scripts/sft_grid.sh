@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Train the mirrored warm-start grid on 3 GPUs (one lane per GPU, jobs sequential within a lane).
-# Run from the repo root with the venv active.
+# Run from the repo root via `uv run bash ...` (puts the project venv on PATH).
 #
-#   bash scripts/sft_grid.sh medium                 # A/B for 55 60 70 80
-#   MIXES="90" bash scripts/sft_grid.sh medium      # add 90/10 later if needed
-#   MIXES="" EXTRA="N50" bash scripts/sft_grid.sh medium   # neutral start only
+#   uv run bash scripts/sft_grid.sh L3                 # A/B for 55 60 70 80
+#   MIXES="90" uv run bash scripts/sft_grid.sh L3      # add 90/10 later if needed
+#   MIXES="" EXTRA="N50" uv run bash scripts/sft_grid.sh L3   # neutral start only
 set -euo pipefail
 
 D=${1:?usage: sft_grid.sh <difficulty>}

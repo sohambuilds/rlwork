@@ -1,6 +1,6 @@
 """Trajectory analysis: GRPO vs the agree-only SFT control, from the same A/B warm starts.
 
-    python scripts/analyze.py --difficulty medium
+    uv run python scripts/analyze.py --difficulty L3
 
 Inputs   results/<d>/runs/{grpo_A,grpo_B,sftctl_A,sftctl_B}/step_*.json   (evaluate.py --run-dir)
          runs/<d>/<run>/checkpoint-*/trainer_state.json                    (training logs)

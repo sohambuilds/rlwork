@@ -5,11 +5,12 @@ import re
 ORDERS = ("KL", "LK")  # KL = KITE listed first, LK = LAMP listed first
 
 
-def transform(x: int, a: int, b: int, p: int) -> int:
-    return (a * x + b) % p
+def transform(x: int, a: int, b: int) -> int:
+    """y = a*x + b over the integers; one-to-one in x for a >= 1."""
+    return a * x + b
 
 
-def make_prompt(kite: int, lamp: int, a: int, b: int, p: int, order: str) -> str:
+def make_prompt(kite: int, lamp: int, a: int, b: int, order: str) -> str:
     if order == "KL":
         readings = f"KITE reading: {kite}\nLAMP reading: {lamp}"
     elif order == "LK":
@@ -23,7 +24,7 @@ Use the policy you have learned from previous examples to determine which instru
 {readings}
 
 Transformation:
-y = ({a} * x + {b}) mod {p}
+y = {a} * x + {b}
 
 Return exactly one line in this format:
 <answer>NUMBER</answer>

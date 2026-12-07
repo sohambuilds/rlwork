@@ -1,14 +1,14 @@
 """Supervised training. Run from the repo root on ONE GPU.
 
 Warm start (fixed WARM_STEPS budget, new LoRA on the base model):
-    CUDA_VISIBLE_DEVICES=0 python scripts/train_sft.py --mode warm --difficulty medium --name A70
-        -> data/medium/sft_warm_A70.jsonl  ->  runs/medium/sft/A70/final
+    CUDA_VISIBLE_DEVICES=0 uv run python scripts/train_sft.py --mode warm --difficulty L3 --name A70
+        -> data/L3/sft_warm_A70.jsonl  ->  runs/L3/sft/A70/final
 
 Agree-only SFT control (continues the warm-start adapter; same prompts/order/steps/LoRA/optimiser/LR as GRPO):
-    CUDA_VISIBLE_DEVICES=0 python scripts/train_sft.py --mode control --difficulty medium \
-        --adapter runs/medium/sft/A70/final --output runs/medium/sftctl_A
+    CUDA_VISIBLE_DEVICES=0 uv run python scripts/train_sft.py --mode control --difficulty L3 \
+        --adapter runs/L3/sft/A70/final --output runs/L3/sftctl_A
     Secondary, clearly labelled, only if the primary never overlaps GRPO's competence range:
-        ... --lr 3e-5 --output runs/medium/sftctl_A_secondary_lr3e-5
+        ... --lr 3e-5 --output runs/L3/sftctl_A_secondary_lr3e-5
 """
 
 import argparse

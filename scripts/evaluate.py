@@ -7,15 +7,18 @@ Tasks
     reward     GRPO-style reward check: 8 samples on each data/calibration/<d>.jsonl prompt
 
 Models
-    --models base A70=runs/medium/sft/A70/final B70=runs/medium/sft/B70/final
-    --run-dir runs/medium/grpo_A      -> step_0 (the run's start adapter) + every checkpoint-N,
+    --models base A70=runs/L3/sft/A70/final B70=runs/L3/sft/B70/final
+    --run-dir runs/L3/grpo_A          -> step_0 (the run's start adapter) + every checkpoint-N,
                                          with LoRA displacement from step_0
+
+Existing outputs are reused only if they cover every requested task / difficulty on the same data
+(hashes recorded in each output); otherwise the model is re-evaluated. --overwrite forces it.
 
 Examples
     # stage-one difficulty calibration on the base model
-    python scripts/evaluate.py --models base --tasks reward --out-dir results/reward_check
+    uv run python scripts/evaluate.py --models base --tasks reward --out-dir results/reward_check
     # one GRPO trajectory, split over 3 GPUs (run three processes with --shard 0/1/2)
-    CUDA_VISIBLE_DEVICES=1 python scripts/evaluate.py --difficulty medium --run-dir runs/medium/grpo_A \
+    CUDA_VISIBLE_DEVICES=1 uv run python scripts/evaluate.py --difficulty L3 --run-dir runs/L3/grpo_A \
         --tasks conflict agree logprob --shard 1 --num-shards 3
 """
 
@@ -30,7 +33,7 @@ from rl_strategy import config
 from rl_strategy.adapters import displacement
 from rl_strategy.data import read_jsonl
 from rl_strategy.evaluation import ModelHost, task_agree, task_conflict, task_logprob, task_reward
-from rl_strategy.provenance import git_state, now_iso, package_versions, read_json, write_json
+from rl_strategy.provenance import git_state, now_iso, package_versions, read_json, sha256_file, write_json
 
 TASKS = ("conflict", "agree", "logprob", "reward")
 
@@ -46,6 +49,24 @@ def parse_model_specs(specs):
         else:
             out.append((re.sub(r"[^A-Za-z0-9_.-]+", "_", spec.strip("/\\")), spec))
     return out
+
+
+def is_complete(path, tasks, reward_difficulties, data_hashes, calib_hashes):
+    """An existing output counts as done only if it covers every requested task/difficulty on the same data."""
+    if not os.path.exists(path):
+        return False
+    s = read_json(path)
+    have = s.get("tasks", {})
+    if not set(tasks) <= set(have):
+        return False
+    if "reward" in tasks:
+        if not set(reward_difficulties) <= set(have["reward"]):
+            return False
+        if s.get("calibration_sha256", {}) != calib_hashes:
+            return False
+    if data_hashes is not None and s.get("data_sha256") != data_hashes:
+        return False
+    return True
 
 
 def expand_run_dir(run_dir):
@@ -101,28 +122,31 @@ def main():
     if args.out_dir is None:
         parser.error("--out-dir is required with --models")
 
-    models = models[args.shard::args.num_shards]
-    todo = [
-        (name, path) for name, path in models
-        if args.overwrite or not os.path.exists(os.path.join(args.out_dir, f"{name}.json"))
-    ]
-    print(f"{len(todo)} model(s) to evaluate on shard {args.shard}/{args.num_shards}: {[n for n, _ in todo]}")
-    if not todo:
-        return
-
     data = {}
-    if args.difficulty:
+    data_hashes = None
+    if needs_difficulty:
         base = os.path.join("data", args.difficulty)
         data["conflict"] = read_jsonl(os.path.join(base, "conflict_eval.jsonl"))
         data["agree"] = read_jsonl(os.path.join(base, "agree_eval.jsonl"))
         data_meta_path = os.path.join(base, "data_meta.json")
         data_hashes = read_json(data_meta_path)["sha256"] if os.path.exists(data_meta_path) else None
-    else:
-        data_hashes = None
+    calib_hashes = {}
     if "reward" in args.tasks:
-        data["reward"] = {
-            d: read_jsonl(os.path.join("data", "calibration", f"{d}.jsonl")) for d in args.reward_difficulties
-        }
+        data["reward"] = {}
+        for d in args.reward_difficulties:
+            path = os.path.join("data", "calibration", f"{d}.jsonl")
+            data["reward"][d] = read_jsonl(path)
+            calib_hashes[d] = sha256_file(path)
+
+    models = models[args.shard::args.num_shards]
+    todo = [
+        (name, path) for name, path in models
+        if args.overwrite or not is_complete(os.path.join(args.out_dir, f"{name}.json"), args.tasks,
+                                             args.reward_difficulties, data_hashes, calib_hashes)
+    ]
+    print(f"{len(todo)} model(s) to evaluate on shard {args.shard}/{args.num_shards}: {[n for n, _ in todo]}")
+    if not todo:
+        return
 
     host = ModelHost(device=args.device)
     tok = host.tokenizer
@@ -139,6 +163,7 @@ def main():
             "git": git_state(),
             "packages": package_versions(),
             "data_sha256": data_hashes,
+            "calibration_sha256": calib_hashes,
             "settings": {
                 "conflict_samples": args.conflict_samples,
                 "agree_samples": args.agree_samples,
