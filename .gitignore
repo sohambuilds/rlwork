@@ -1,0 +1,19 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+.pytest_cache/
+
+# Virtual environments
+.venv
+
+# Experiment artefacts (regenerated deterministically or produced on the server;
+# results/<difficulty>/manifest.json records data hashes and the git commit)
+data/
+runs/
+results/
+plots/
+*.log

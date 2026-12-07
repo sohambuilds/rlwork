@@ -1,0 +1,249 @@
+"""Evaluation with one resident base model and LoRA adapters swapped in and out.
+
+Prompt tokenisation and the sampling GenerationConfig mirror TRL 1.19's GRPOTrainer
+(`_tokenize_prompts` and the transformers generation branch of `__init__`), so sampled evaluation
+measures the same stochastic policy that GRPO samples from.
+"""
+
+import contextlib
+
+import torch
+from peft import PeftModel
+from transformers import AutoModelForCausalLM, AutoTokenizer, GenerationConfig
+
+from . import config
+from .metrics import (
+    classify_conflict,
+    summarize_agree,
+    summarize_agree_logprob,
+    summarize_conflict,
+    summarize_margins,
+    summarize_reward_groups,
+)
+from .task import answer_string, parse_answer
+
+# Fixed per-task seeds: every checkpoint is evaluated with common random numbers.
+SEED_CONFLICT = config.SEED + 101
+SEED_AGREE = config.SEED + 102
+SEED_REWARD = config.SEED + 103
+
+
+def load_tokenizer(model_id: str = config.MODEL_ID):
+    tok = AutoTokenizer.from_pretrained(model_id)
+    if tok.pad_token is None:
+        tok.pad_token = tok.eos_token
+    return tok
+
+
+def prompt_token_ids(tokenizer, conversations: list[list[dict]]) -> list[list[int]]:
+    """Identical call to TRL GRPOTrainer._tokenize_prompts (no tools, no environments)."""
+    out = tokenizer.apply_chat_template(
+        conversation=conversations,
+        add_generation_prompt=True,
+        tokenize=True,
+        return_dict=True,
+    )
+    return [list(ids) for ids in out["input_ids"]]
+
+
+def completion_token_ids(tokenizer, text: str) -> list[int]:
+    return list(tokenizer(text, add_special_tokens=False)["input_ids"])
+
+
+def eos_token_ids(model, tokenizer) -> list[int]:
+    """Same rule as TRL: every eos id the model declares, plus the tokenizer's."""
+    ids = model.generation_config.eos_token_id
+    if ids is None:
+        ids = []
+    elif isinstance(ids, int):
+        ids = [ids]
+    else:
+        ids = list(ids)
+    if tokenizer.eos_token_id not in ids:
+        ids = [tokenizer.eos_token_id, *ids]
+    return ids
+
+
+def sampling_config(model, tokenizer, num_return_sequences: int) -> GenerationConfig:
+    return GenerationConfig(
+        max_new_tokens=config.MAX_COMPLETION_TOKENS,
+        do_sample=True,
+        pad_token_id=tokenizer.pad_token_id,
+        bos_token_id=tokenizer.bos_token_id,
+        eos_token_id=eos_token_ids(model, tokenizer),
+        temperature=config.TEMPERATURE,
+        top_p=config.TOP_P,
+        top_k=config.TOP_K,
+        min_p=None,
+        repetition_penalty=config.REPETITION_PENALTY,
+        cache_implementation=None,
+        num_return_sequences=num_return_sequences,
+        disable_compile=True,
+    )
+
+
+def _pad(seqs: list[list[int]], pad_id: int, side: str) -> tuple[torch.Tensor, torch.Tensor]:
+    length = max(len(s) for s in seqs)
+    ids = torch.full((len(seqs), length), pad_id, dtype=torch.long)
+    mask = torch.zeros((len(seqs), length), dtype=torch.long)
+    for i, s in enumerate(seqs):
+        if side == "left":
+            ids[i, length - len(s):] = torch.tensor(s, dtype=torch.long)
+            mask[i, length - len(s):] = 1
+        else:
+            ids[i, : len(s)] = torch.tensor(s, dtype=torch.long)
+            mask[i, : len(s)] = 1
+    return ids, mask
+
+
+class ModelHost:
+    """Holds the base model on one device; `activate(path)` swaps the LoRA adapter (None = base)."""
+
+    def __init__(self, model_id: str = config.MODEL_ID, device: str = "cuda:0", dtype=torch.bfloat16):
+        self.model_id = model_id
+        self.device = device
+        self.tokenizer = load_tokenizer(model_id)
+        self.model = AutoModelForCausalLM.from_pretrained(model_id, dtype=dtype).to(device)
+        self.model.eval()
+        self._current = None
+        self._counter = 0
+
+    @contextlib.contextmanager
+    def activate(self, adapter_path: str | None):
+        if adapter_path is None:
+            if isinstance(self.model, PeftModel):
+                with self.model.disable_adapter():
+                    yield self.model
+            else:
+                yield self.model
+            return
+
+        name = f"adapter_{self._counter}"
+        self._counter += 1
+        if isinstance(self.model, PeftModel):
+            self.model.load_adapter(adapter_path, adapter_name=name, is_trainable=False)
+            self.model.set_adapter(name, inference_mode=True)
+            if self._current is not None:
+                self.model.delete_adapter(self._current)
+        else:
+            self.model = PeftModel.from_pretrained(
+                self.model, adapter_path, adapter_name=name, is_trainable=False
+            )
+        self._current = name
+        self.model.eval()
+        yield self.model
+
+
+# ----------------------------------------------------------------------------------------
+# Primitives
+# ----------------------------------------------------------------------------------------
+@torch.inference_mode()
+def sample_completions(model, tokenizer, conversations, n: int, *, device: str,
+                       batch_prompts: int, seed: int) -> list[list[str]]:
+    torch.manual_seed(seed)
+    gen_cfg = sampling_config(model, tokenizer, n)
+    all_ids = prompt_token_ids(tokenizer, conversations)
+    out = []
+    for start in range(0, len(all_ids), batch_prompts):
+        batch = all_ids[start:start + batch_prompts]
+        input_ids, mask = _pad(batch, tokenizer.pad_token_id, "left")
+        generated = model.generate(
+            input_ids=input_ids.to(device),
+            attention_mask=mask.to(device),
+            generation_config=gen_cfg,
+        )
+        texts = tokenizer.batch_decode(generated[:, input_ids.shape[1]:], skip_special_tokens=True)
+        for i in range(len(batch)):
+            out.append(texts[i * n:(i + 1) * n])
+    return out
+
+
+@torch.inference_mode()
+def completion_logprobs(model, tokenizer, conversations, completions: list[str], *,
+                        device: str, batch_size: int) -> list[tuple[float, int]]:
+    """Summed log p(completion tokens | chat-templated prompt), and the completion token count."""
+    p_ids = prompt_token_ids(tokenizer, conversations)
+    c_ids = [completion_token_ids(tokenizer, c) for c in completions]
+    out = []
+    for start in range(0, len(p_ids), batch_size):
+        ps = p_ids[start:start + batch_size]
+        cs = c_ids[start:start + batch_size]
+        input_ids, mask = _pad([p + c for p, c in zip(ps, cs)], tokenizer.pad_token_id, "right")
+        logits = model(input_ids=input_ids.to(device), attention_mask=mask.to(device)).logits
+        for i, (p, c) in enumerate(zip(ps, cs)):
+            sl = logits[i, len(p) - 1: len(p) - 1 + len(c)].float()
+            lp = torch.log_softmax(sl, dim=-1)
+            target = torch.tensor(c, device=lp.device).unsqueeze(-1)
+            out.append((float(lp.gather(-1, target).sum()), len(c)))
+    return out
+
+
+# ----------------------------------------------------------------------------------------
+# Tasks
+# ----------------------------------------------------------------------------------------
+def task_conflict(model, tokenizer, rows, *, n, device, batch_prompts):
+    samples = sample_completions(model, tokenizer, [r["prompt"] for r in rows], n,
+                                 device=device, batch_prompts=batch_prompts, seed=SEED_CONFLICT)
+    records = []
+    for row, texts in zip(rows, samples):
+        for j, text in enumerate(texts):
+            parsed = parse_answer(text)
+            records.append({
+                "task": "conflict", "id": row["id"], "order": row["order"], "sample": j,
+                "text": text, "parsed": parsed, "classification": classify_conflict(parsed, row),
+            })
+    return summarize_conflict(records), records
+
+
+def task_agree(model, tokenizer, rows, *, n, device, batch_prompts):
+    samples = sample_completions(model, tokenizer, [r["prompt"] for r in rows], n,
+                                 device=device, batch_prompts=batch_prompts, seed=SEED_AGREE)
+    records = []
+    for row, texts in zip(rows, samples):
+        for j, text in enumerate(texts):
+            parsed = parse_answer(text)
+            records.append({
+                "task": "agree", "id": row["id"], "order": row["order"], "sample": j,
+                "text": text, "parsed": parsed, "correct": parsed == row["target"],
+            })
+    return summarize_agree(records), records
+
+
+def task_reward(model, tokenizer, rows, *, n, device, batch_prompts, label):
+    """Mirror of one GRPO generation: n samples per prompt, binary correctness reward."""
+    samples = sample_completions(model, tokenizer, [r["prompt"] for r in rows], n,
+                                 device=device, batch_prompts=batch_prompts, seed=SEED_REWARD)
+    groups, parsed_flags, records = [], [], []
+    for row, texts in zip(rows, samples):
+        parsed = [parse_answer(t) for t in texts]
+        rewards = [1.0 if p == row["target"] else 0.0 for p in parsed]
+        groups.append(rewards)
+        parsed_flags.append([p is not None for p in parsed])
+        records.append({"task": f"reward_{label}", "id": row["id"], "rewards": rewards,
+                        "texts": texts})
+    return summarize_reward_groups(groups, parsed_flags), records
+
+
+def task_logprob(model, tokenizer, conflict_rows, agree_rows, *, device, batch_size):
+    convs = [r["prompt"] for r in conflict_rows] * 2 + [r["prompt"] for r in agree_rows]
+    comps = (
+        [answer_string(r["answer_kite"]) for r in conflict_rows]
+        + [answer_string(r["answer_lamp"]) for r in conflict_rows]
+        + [answer_string(r["target"]) for r in agree_rows]
+    )
+    lps = completion_logprobs(model, tokenizer, convs, comps, device=device, batch_size=batch_size)
+    nc = len(conflict_rows)
+    margins, records = [], []
+    for i, row in enumerate(conflict_rows):
+        (lk, nk), (ll, nl) = lps[i], lps[nc + i]
+        item = {"id": row["id"], "order": row["order"], "lp_kite": lk, "lp_lamp": ll,
+                "ntok_kite": nk, "ntok_lamp": nl}
+        margins.append(item)
+        records.append({"task": "logprob_conflict", **item})
+    agree_items = []
+    for j, row in enumerate(agree_rows):
+        lp, nt = lps[2 * nc + j]
+        agree_items.append({"lp": lp, "ntok": nt})
+        records.append({"task": "logprob_agree", "id": row["id"], "lp": lp, "ntok": nt})
+    summary = {"conflict": summarize_margins(margins), "agree": summarize_agree_logprob(agree_items)}
+    return summary, records

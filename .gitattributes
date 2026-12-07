@@ -1,0 +1,2 @@
+# LF everywhere: shell scripts must run on the Linux server, and generated data is hashed byte-for-byte.
+* text=auto eol=lf

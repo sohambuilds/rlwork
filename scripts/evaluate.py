@@ -1,0 +1,201 @@
+"""Evaluate the base model and/or LoRA adapters with ONE resident base model. Run from the repo root.
+
+Tasks
+    conflict   sampled conflict behaviour (parse / classifiable / order-conditional KITE rates)
+    agree      sampled agree accuracy
+    logprob    teacher-forced KITE-vs-LAMP margin on conflict_eval + log p(correct) on agree_eval
+    reward     GRPO-style reward check: 8 samples on each data/calibration/<d>.jsonl prompt
+
+Models
+    --models base A70=runs/medium/sft/A70/final B70=runs/medium/sft/B70/final
+    --run-dir runs/medium/grpo_A      -> step_0 (the run's start adapter) + every checkpoint-N,
+                                         with LoRA displacement from step_0
+
+Examples
+    # stage-one difficulty calibration on the base model
+    python scripts/evaluate.py --models base --tasks reward --out-dir results/reward_check
+    # one GRPO trajectory, split over 3 GPUs (run three processes with --shard 0/1/2)
+    CUDA_VISIBLE_DEVICES=1 python scripts/evaluate.py --difficulty medium --run-dir runs/medium/grpo_A \
+        --tasks conflict agree logprob --shard 1 --num-shards 3
+"""
+
+import argparse
+import glob
+import json
+import os
+import re
+import time
+
+from rl_strategy import config
+from rl_strategy.adapters import displacement
+from rl_strategy.data import read_jsonl
+from rl_strategy.evaluation import ModelHost, task_agree, task_conflict, task_logprob, task_reward
+from rl_strategy.provenance import git_state, now_iso, package_versions, read_json, write_json
+
+TASKS = ("conflict", "agree", "logprob", "reward")
+
+
+def parse_model_specs(specs):
+    out = []
+    for spec in specs:
+        if spec == "base":
+            out.append(("base", None))
+        elif "=" in spec:
+            name, path = spec.split("=", 1)
+            out.append((name, path))
+        else:
+            out.append((re.sub(r"[^A-Za-z0-9_.-]+", "_", spec.strip("/\\")), spec))
+    return out
+
+
+def expand_run_dir(run_dir):
+    meta = read_json(os.path.join(run_dir, "run_meta.json"))
+    start = meta.get("start_adapter")
+    models = [("step_0", start)]
+    ckpts = []
+    for path in glob.glob(os.path.join(run_dir, "checkpoint-*")):
+        m = re.fullmatch(r"checkpoint-(\d+)", os.path.basename(path))
+        if m and os.path.exists(os.path.join(path, "adapter_model.safetensors")):
+            ckpts.append((int(m.group(1)), path))
+    for step, path in sorted(ckpts):
+        models.append((f"step_{step}", path))
+    return models, start, meta
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--difficulty", choices=list(config.DIFFICULTIES))
+    parser.add_argument("--models", nargs="*", default=[])
+    parser.add_argument("--run-dir")
+    parser.add_argument("--tasks", nargs="+", choices=TASKS, required=True)
+    parser.add_argument("--reward-difficulties", nargs="+", default=list(config.DIFFICULTIES),
+                        choices=list(config.DIFFICULTIES))
+    parser.add_argument("--out-dir")
+    parser.add_argument("--conflict-samples", type=int, default=config.EVAL_CONFLICT_SAMPLES)
+    parser.add_argument("--agree-samples", type=int, default=config.EVAL_AGREE_SAMPLES)
+    parser.add_argument("--reward-samples", type=int, default=config.REWARD_CHECK_SAMPLES)
+    parser.add_argument("--batch-prompts", type=int, default=64,
+                        help="prompts per generate() call (x samples = sequences)")
+    parser.add_argument("--logprob-batch", type=int, default=32)
+    parser.add_argument("--shard", type=int, default=0)
+    parser.add_argument("--num-shards", type=int, default=1)
+    parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--overwrite", action="store_true")
+    args = parser.parse_args()
+
+    needs_difficulty = {"conflict", "agree", "logprob"} & set(args.tasks)
+    if needs_difficulty and not args.difficulty:
+        parser.error(f"--difficulty is required for tasks {sorted(needs_difficulty)}")
+
+    start_adapter = None
+    run_meta = None
+    models = parse_model_specs(args.models)
+    if args.run_dir:
+        run_models, start_adapter, run_meta = expand_run_dir(args.run_dir)
+        models += run_models
+        if args.out_dir is None:
+            args.out_dir = os.path.join("results", args.difficulty or "misc", "runs",
+                                        os.path.basename(os.path.normpath(args.run_dir)))
+    if not models:
+        parser.error("nothing to evaluate: give --models and/or --run-dir")
+    if args.out_dir is None:
+        parser.error("--out-dir is required with --models")
+
+    models = models[args.shard::args.num_shards]
+    todo = [
+        (name, path) for name, path in models
+        if args.overwrite or not os.path.exists(os.path.join(args.out_dir, f"{name}.json"))
+    ]
+    print(f"{len(todo)} model(s) to evaluate on shard {args.shard}/{args.num_shards}: {[n for n, _ in todo]}")
+    if not todo:
+        return
+
+    data = {}
+    if args.difficulty:
+        base = os.path.join("data", args.difficulty)
+        data["conflict"] = read_jsonl(os.path.join(base, "conflict_eval.jsonl"))
+        data["agree"] = read_jsonl(os.path.join(base, "agree_eval.jsonl"))
+        data_meta_path = os.path.join(base, "data_meta.json")
+        data_hashes = read_json(data_meta_path)["sha256"] if os.path.exists(data_meta_path) else None
+    else:
+        data_hashes = None
+    if "reward" in args.tasks:
+        data["reward"] = {
+            d: read_jsonl(os.path.join("data", "calibration", f"{d}.jsonl")) for d in args.reward_difficulties
+        }
+
+    host = ModelHost(device=args.device)
+    tok = host.tokenizer
+
+    for name, path in todo:
+        t0 = time.time()
+        summary = {
+            "model": name,
+            "adapter": path,
+            "difficulty": args.difficulty,
+            "run_dir": args.run_dir,
+            "run_kind": run_meta.get("kind") if run_meta else None,
+            "evaluated": now_iso(),
+            "git": git_state(),
+            "packages": package_versions(),
+            "data_sha256": data_hashes,
+            "settings": {
+                "conflict_samples": args.conflict_samples,
+                "agree_samples": args.agree_samples,
+                "reward_samples": args.reward_samples,
+                "temperature": config.TEMPERATURE, "top_p": config.TOP_P, "top_k": config.TOP_K,
+                "max_new_tokens": config.MAX_COMPLETION_TOKENS,
+            },
+            "tasks": {},
+        }
+        m = re.fullmatch(r"step_(\d+)", name)
+        if args.run_dir and m:
+            summary["step"] = int(m.group(1))
+            if path is not None and start_adapter is not None:
+                summary["displacement"] = (
+                    {"effective_fro": 0.0, "param_l2": 0.0} if path == start_adapter
+                    else displacement(path, start_adapter)
+                )
+        records = []
+        with host.activate(path) as model:
+            if "conflict" in args.tasks:
+                s, r = task_conflict(model, tok, data["conflict"], n=args.conflict_samples,
+                                     device=args.device, batch_prompts=args.batch_prompts)
+                summary["tasks"]["conflict"] = s
+                records += r
+            if "agree" in args.tasks:
+                s, r = task_agree(model, tok, data["agree"], n=args.agree_samples,
+                                  device=args.device, batch_prompts=args.batch_prompts)
+                summary["tasks"]["agree"] = s
+                records += r
+            if "logprob" in args.tasks:
+                s, r = task_logprob(model, tok, data["conflict"], data["agree"],
+                                    device=args.device, batch_size=args.logprob_batch)
+                summary["tasks"]["logprob"] = s
+                records += r
+            if "reward" in args.tasks:
+                summary["tasks"]["reward"] = {}
+                for d, rows in data["reward"].items():
+                    s, r = task_reward(model, tok, rows, n=args.reward_samples, device=args.device,
+                                       batch_prompts=max(1, args.batch_prompts // 2), label=d)
+                    summary["tasks"]["reward"][d] = s
+                    records += r
+        summary["seconds"] = round(time.time() - t0, 1)
+
+        os.makedirs(args.out_dir, exist_ok=True)
+        write_json(os.path.join(args.out_dir, f"{name}.json"), summary)
+        with open(os.path.join(args.out_dir, f"{name}.records.jsonl"), "w", encoding="utf-8", newline="\n") as f:
+            for rec in records:
+                f.write(json.dumps(rec) + "\n")
+        brief = {k: v for k, v in summary["tasks"].items() if k != "reward"}
+        print(f"[{name}] {summary['seconds']}s", json.dumps(brief.get("conflict", {}), default=str)[:400])
+        if "agree" in brief:
+            print(f"[{name}] agree accuracy={brief['agree']['accuracy']:.3f}")
+        if "reward" in summary["tasks"]:
+            for d, s in summary["tasks"]["reward"].items():
+                print(f"[{name}] reward[{d}] mean={s['mean_reward']:.3f} zero_std={s['zero_std_fraction']:.3f} "
+                      f"parse={s['format_parse_rate']:.3f}")
+
+
+if __name__ == "__main__":
+    main()
