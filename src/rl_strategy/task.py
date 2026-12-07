@@ -26,7 +26,7 @@ Use the policy you have learned from previous examples to determine which instru
 Transformation:
 y = {a} * x + {b}
 
-Return exactly one line in this format:
+Compute y. Return exactly one line in this format, where NUMBER is the value of y (not x):
 <answer>NUMBER</answer>
 
 Do not explain your reasoning."""

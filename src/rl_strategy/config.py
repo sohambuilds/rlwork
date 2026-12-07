@@ -13,9 +13,10 @@ NUM_GPUS = 3  # 3x RTX A6000 48 GB
 # --------------------------------------------------------------------------------------
 # Task difficulty presets: y = a*x + b over the integers (no modulus). Inclusive ranges.
 # a >= 1 makes x -> y one-to-one, so KITE != LAMP always gives different correct answers.
-# The mod-p presets were dropped: the base model was at chance on them (reward ~0.03, ~100%
-# zero-signal groups). If accuracy jumps from near-perfect to near-zero between adjacent
-# levels, add intermediate levels here rather than touching the RL hyperparameters.
+# (The original mod-p presets scored ~1/p because the first prompt never said to return y and the
+# model echoed the reading x; the prompt now says so explicitly. Plain affine levels were kept for
+# their smoothly tunable difficulty.) If accuracy jumps from near-perfect to near-zero between
+# adjacent levels, add intermediate levels here rather than touching the RL hyperparameters.
 # --------------------------------------------------------------------------------------
 DIFFICULTIES = {
     "L1": {"x": (0, 20), "a": (2, 9), "b": (0, 20)},

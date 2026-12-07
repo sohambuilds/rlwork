@@ -29,6 +29,8 @@ def test_prompt_lists_readings_in_requested_order_and_has_no_modulus():
     assert lk.index("LAMP reading: 7") < lk.index("KITE reading: 3")
     assert "y = 5 * x + 2" in kl
     assert "mod" not in kl
+    # The first wording never said the answer is y; the base model echoed the reading x ~100% of the time.
+    assert "NUMBER is the value of y (not x)" in kl
     with pytest.raises(ValueError):
         make_prompt(3, 7, 5, 2, "XX")
 

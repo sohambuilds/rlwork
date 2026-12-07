@@ -30,8 +30,11 @@ Difficulty presets (inclusive ranges, `src/rl_strategy/config.py`):
 
 The measured reward picks the level. If the base model jumps from near-perfect on one level to
 near-zero on the next, **add intermediate levels to `DIFFICULTIES`** and recalibrate. Do not change
-the RL hyperparameters. (The original mod-p presets were dropped because the base model was at chance
-on all of them.)
+the RL hyperparameters.
+
+The prompt says explicitly *"Compute y. … where NUMBER is the value of y (not x)"*. The first wording
+never said which number to return, and the base model echoed the reading x in ~99–100% of samples.
+That is also why the original mod-p presets scored ≈ 1/p.
 
 ## Layout
 
@@ -69,9 +72,13 @@ rm -rf data results runs plots
 ```bash
 uv run python scripts/make_data.py --calibration     # data/calibration/L1..L5.jsonl (+ tokenizer budget check)
 CUDA_VISIBLE_DEVICES=0 uv run python scripts/evaluate.py --models base --tasks reward --out-dir results/reward_check
+uv run python scripts/inspect_samples.py results/reward_check/base.records.jsonl   # what is it answering?
 uv run python scripts/choose.py difficulty results/reward_check/base.json
 D=L3                                                 # whatever it SELECTED
 ```
+
+`inspect_samples.py` sorts every sample as y / x / a·x / x+b / a / b / near-y / other. If anything
+other than y or near-y dominates, the model is misreading the task; fix that before choosing a level.
 
 Gate: `0.20 <= mean reward <= 0.80` and `zero_std <= 0.50`. This is a rough first choice; the
 binding check is step 4, on the actual warm starts.
@@ -233,7 +240,8 @@ uv run pytest -q -m network                   # real Qwen tokenizer + tiny-model
 
 | context.md | now | why |
 |---|---|---|
-| `y = (a·x + b) mod p`, p ∈ {23, 47, 97} | `y = a·x + b`, levels L1–L5 chosen by measured reward | base model at chance on mod p (reward ≈ 0.03, ~100% zero-signal groups) |
+| `y = (a·x + b) mod p`, p ∈ {23, 47, 97} | `y = a·x + b`, levels L1–L5 chosen by measured reward | smoothly tunable difficulty (the mod-p "at chance" result was really the prompt issue below) |
+| "Return exactly one line in this format: `<answer>NUMBER</answer>`" | "Compute y. Return … where NUMBER is the value of y (not x)" | the base model echoed the reading x in ~99–100% of samples |
 | "coverage" ≥ 0.8 gate | separate `format_parse_rate` (gated) from `strategy_classifiable_rate` | coverage ≈ arithmetic accuracy |
 | marginal KITE rate | order-conditional r_KF, r_LF → S and P_pos | "use first/second reading" also gets full reward |
 | early-stopped 100%-label SFT, anchors front-loaded | fixed 64-step mirrored mixtures (55/60/70/80[/90]), per-order balanced, nested, anchors interleaved | equal training for A and B; mirror-image supervision |
