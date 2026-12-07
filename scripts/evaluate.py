@@ -32,7 +32,14 @@ import time
 from rl_strategy import config
 from rl_strategy.adapters import displacement
 from rl_strategy.data import read_jsonl
-from rl_strategy.evaluation import ModelHost, task_agree, task_conflict, task_logprob, task_reward
+from rl_strategy.evaluation import (
+    ModelHost,
+    sampling_params,
+    task_agree,
+    task_conflict,
+    task_logprob,
+    task_reward,
+)
 from rl_strategy.provenance import git_state, now_iso, package_versions, read_json, sha256_file, write_json
 
 TASKS = ("conflict", "agree", "logprob", "reward")
@@ -51,11 +58,15 @@ def parse_model_specs(specs):
     return out
 
 
-def is_complete(path, tasks, reward_difficulties, data_hashes, calib_hashes):
-    """An existing output counts as done only if it covers every requested task/difficulty on the same data."""
+def is_complete(path, tasks, reward_difficulties, data_hashes, calib_hashes, settings=None):
+    """An existing output counts as done only if it covers every requested task/difficulty on the same data
+    with the same sampling settings."""
     if not os.path.exists(path):
         return False
     s = read_json(path)
+    for key, value in (settings or {}).items():
+        if s.get("settings", {}).get(key) != value:
+            return False
     have = s.get("tasks", {})
     if not set(tasks) <= set(have):
         return False
@@ -102,11 +113,26 @@ def main():
     parser.add_argument("--num-shards", type=int, default=1)
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--overwrite", action="store_true")
+    diag = parser.add_argument_group("diagnostic sampling overrides (reward task only; never used by training)")
+    diag.add_argument("--temperature", type=float)
+    diag.add_argument("--top-p", type=float)
+    diag.add_argument("--top-k", type=int, help="0 disables top-k")
     args = parser.parse_args()
 
     needs_difficulty = {"conflict", "agree", "logprob"} & set(args.tasks)
     if needs_difficulty and not args.difficulty:
         parser.error(f"--difficulty is required for tasks {sorted(needs_difficulty)}")
+    overrides = {k: v for k, v in (("temperature", args.temperature), ("top_p", args.top_p),
+                                   ("top_k", args.top_k)) if v is not None}
+    if overrides and set(args.tasks) != {"reward"}:
+        parser.error("sampling overrides are a reward-check diagnostic; use them with --tasks reward only")
+    sampling = sampling_params(overrides)
+    expected_settings = dict(sampling)
+    for task, key, value in (("conflict", "conflict_samples", args.conflict_samples),
+                             ("agree", "agree_samples", args.agree_samples),
+                             ("reward", "reward_samples", args.reward_samples)):
+        if task in args.tasks:
+            expected_settings[key] = value
 
     start_adapter = None
     run_meta = None
@@ -142,7 +168,8 @@ def main():
     todo = [
         (name, path) for name, path in models
         if args.overwrite or not is_complete(os.path.join(args.out_dir, f"{name}.json"), args.tasks,
-                                             args.reward_difficulties, data_hashes, calib_hashes)
+                                             args.reward_difficulties, data_hashes, calib_hashes,
+                                             expected_settings)
     ]
     print(f"{len(todo)} model(s) to evaluate on shard {args.shard}/{args.num_shards}: {[n for n, _ in todo]}")
     if not todo:
@@ -168,7 +195,8 @@ def main():
                 "conflict_samples": args.conflict_samples,
                 "agree_samples": args.agree_samples,
                 "reward_samples": args.reward_samples,
-                "temperature": config.TEMPERATURE, "top_p": config.TOP_P, "top_k": config.TOP_K,
+                **sampling,
+                "sampling_override": bool(overrides),
                 "max_new_tokens": config.MAX_COMPLETION_TOKENS,
             },
             "tasks": {},
@@ -202,7 +230,8 @@ def main():
                 summary["tasks"]["reward"] = {}
                 for d, rows in data["reward"].items():
                     s, r = task_reward(model, tok, rows, n=args.reward_samples, device=args.device,
-                                       batch_prompts=max(1, args.batch_prompts // 2), label=d)
+                                       batch_prompts=max(1, args.batch_prompts // 2), label=d,
+                                       sampling=overrides or None)
                     summary["tasks"]["reward"][d] = s
                     records += r
         summary["seconds"] = round(time.time() - t0, 1)
@@ -217,8 +246,11 @@ def main():
         if "agree" in brief:
             print(f"[{name}] agree accuracy={brief['agree']['accuracy']:.3f}")
         if "reward" in summary["tasks"]:
+            print(f"[{name}] sampling: T={sampling['temperature']} top_p={sampling['top_p']} "
+                  f"top_k={sampling['top_k']} samples/prompt={args.reward_samples}")
             for d, s in summary["tasks"]["reward"].items():
-                print(f"[{name}] reward[{d}] mean={s['mean_reward']:.3f} zero_std={s['zero_std_fraction']:.3f} "
+                by_size = " ".join(f"zero_std@{k}={v:.3f}" for k, v in s["zero_std_by_group_size"].items())
+                print(f"[{name}] reward[{d}] mean={s['mean_reward']:.3f} {by_size} "
                       f"parse={s['format_parse_rate']:.3f}")
 
 

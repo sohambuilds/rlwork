@@ -100,11 +100,22 @@ def summarize_reward_groups(groups: list[list[float]], parsed_flags: list[list[b
     flat = [x for g in groups for x in g]
     flat_parsed = [x for g in parsed_flags for x in g]
     zero_std = sum(len(set(g)) == 1 for g in groups)
+    size = len(groups[0]) if groups else 0
+    # What a GRPO group of k samples would see, using the first k samples of each group.
+    by_size = {
+        str(k): _ratio(sum(len(set(g[:k])) == 1 for g in groups), len(groups))
+        for k in (4, 8, 16, 32) if k <= size
+    }
+    histogram = {str(c): 0 for c in range(size + 1)}
+    for g in groups:
+        histogram[str(int(sum(g)))] += 1
     return {
         "n_groups": len(groups),
-        "group_size": len(groups[0]) if groups else 0,
+        "group_size": size,
         "mean_reward": _mean(flat),
         "zero_std_fraction": _ratio(zero_std, len(groups)),
+        "zero_std_by_group_size": by_size,
+        "correct_count_histogram": histogram,
         "all_correct_fraction": _ratio(sum(all(x == 1.0 for x in g) for g in groups), len(groups)),
         "all_wrong_fraction": _ratio(sum(all(x == 0.0 for x in g) for g in groups), len(groups)),
         "format_parse_rate": _ratio(sum(flat_parsed), len(flat_parsed)),

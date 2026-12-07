@@ -6,6 +6,9 @@
 For each agree prompt (x = KITE = LAMP, y = a*x + b) every sampled answer is put in the first matching
 category: y (correct) | x (echoed the reading) | a*x (dropped +b) | x+b (dropped a) | a | b |
 near_y (|N - y| <= 10) | other | unparsed.
+
+Also prints, per level, how many of each prompt's samples were correct, the fraction of prompts with
+mixed outcomes (the only ones GRPO learns from) and the mean number of distinct answers per prompt.
 """
 
 import argparse
@@ -53,6 +56,15 @@ def main():
         total = sum(counts.values())
         print(f"\n{level}  ({len(recs)} prompts, {total} samples)")
         print("  " + "  ".join(f"{c}={counts[c] / total:.3f}" for c in CATEGORIES if counts[c]))
+        # Per-prompt spread: GRPO only learns from prompts whose samples disagree.
+        n = len(recs[0]["texts"])
+        correct = Counter(
+            sum(categorise(parse_answer(t), rows[rec["id"]]) == "y" for t in rec["texts"]) for rec in recs
+        )
+        mixed = sum(v for c, v in correct.items() if 0 < c < n) / len(recs)
+        distinct = sum(len({parse_answer(t) for t in rec["texts"]}) for rec in recs) / len(recs)
+        print(f"  correct per prompt (of {n}): " + " ".join(f"{c}:{correct.get(c, 0)}" for c in range(n + 1)))
+        print(f"  mixed groups={mixed:.3f}   mean distinct answers per prompt={distinct:.2f}")
         for rec in recs[: args.examples]:
             r = rows[rec["id"]]
             y = r["a"] * r["kite"] + r["b"]

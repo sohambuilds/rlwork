@@ -64,16 +64,24 @@ def eos_token_ids(model, tokenizer) -> list[int]:
     return ids
 
 
-def sampling_config(model, tokenizer, num_return_sequences: int) -> GenerationConfig:
+def sampling_params(overrides: dict | None = None) -> dict:
+    """The frozen sampling settings, optionally overridden (diagnostic reward sweeps only)."""
+    params = {"temperature": config.TEMPERATURE, "top_p": config.TOP_P, "top_k": config.TOP_K}
+    params.update({k: v for k, v in (overrides or {}).items() if v is not None})
+    return params
+
+
+def sampling_config(model, tokenizer, num_return_sequences: int, overrides: dict | None = None) -> GenerationConfig:
+    s = sampling_params(overrides)
     return GenerationConfig(
         max_new_tokens=config.MAX_COMPLETION_TOKENS,
         do_sample=True,
         pad_token_id=tokenizer.pad_token_id,
         bos_token_id=tokenizer.bos_token_id,
         eos_token_id=eos_token_ids(model, tokenizer),
-        temperature=config.TEMPERATURE,
-        top_p=config.TOP_P,
-        top_k=config.TOP_K,
+        temperature=s["temperature"],
+        top_p=s["top_p"],
+        top_k=s["top_k"],
         min_p=None,
         repetition_penalty=config.REPETITION_PENALTY,
         cache_implementation=None,
@@ -139,9 +147,9 @@ class ModelHost:
 # ----------------------------------------------------------------------------------------
 @torch.inference_mode()
 def sample_completions(model, tokenizer, conversations, n: int, *, device: str,
-                       batch_prompts: int, seed: int) -> list[list[str]]:
+                       batch_prompts: int, seed: int, sampling: dict | None = None) -> list[list[str]]:
     torch.manual_seed(seed)
-    gen_cfg = sampling_config(model, tokenizer, n)
+    gen_cfg = sampling_config(model, tokenizer, n, sampling)
     all_ids = prompt_token_ids(tokenizer, conversations)
     out = []
     for start in range(0, len(all_ids), batch_prompts):
@@ -209,10 +217,12 @@ def task_agree(model, tokenizer, rows, *, n, device, batch_prompts):
     return summarize_agree(records), records
 
 
-def task_reward(model, tokenizer, rows, *, n, device, batch_prompts, label):
-    """Mirror of one GRPO generation: n samples per prompt, binary correctness reward."""
-    samples = sample_completions(model, tokenizer, [r["prompt"] for r in rows], n,
-                                 device=device, batch_prompts=batch_prompts, seed=SEED_REWARD)
+def task_reward(model, tokenizer, rows, *, n, device, batch_prompts, label, sampling=None):
+    """Mirror of one GRPO generation: n samples per prompt, binary correctness reward.
+
+    `sampling` overrides temperature / top_p / top_k for diagnostic sweeps only."""
+    samples = sample_completions(model, tokenizer, [r["prompt"] for r in rows], n, device=device,
+                                 batch_prompts=batch_prompts, seed=SEED_REWARD, sampling=sampling)
     groups, parsed_flags, records = [], [], []
     for row, texts in zip(rows, samples):
         parsed = [parse_answer(t) for t in texts]

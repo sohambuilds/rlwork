@@ -78,6 +78,15 @@ def test_reward_groups_zero_std():
     assert s["mean_reward"] == pytest.approx((8 + 0 + 4 + 1) / 32)
 
 
+def test_reward_groups_by_group_size_and_histogram():
+    # 16-sample groups: one is uniform in its first 8 but mixed over 16.
+    groups = [[1.0] * 16, [0.0] * 8 + [1.0] * 8, [1.0, 0.0] * 8]
+    s = summarize_reward_groups(groups, [[True] * 16] * 3)
+    assert s["zero_std_by_group_size"] == {"4": 2 / 3, "8": 2 / 3, "16": 1 / 3}
+    assert s["zero_std_fraction"] == pytest.approx(1 / 3)
+    assert s["correct_count_histogram"]["16"] == 1 and s["correct_count_histogram"]["8"] == 2
+
+
 def test_margins():
     items = [
         {"order": "KL", "lp_kite": -1.0, "lp_lamp": -3.0, "ntok_kite": 10, "ntok_lamp": 10},

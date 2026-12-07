@@ -21,10 +21,21 @@ def fmt(x, nd=3):
 
 
 # ----------------------------------------------------------------------------------------
-def select_difficulty(paths):
+def zero_std_at(s, group_size):
+    """Fraction of all-identical groups at the given GRPO group size (first k samples of each group)."""
+    by_size = s.get("zero_std_by_group_size", {})
+    if str(group_size) in by_size:
+        return by_size[str(group_size)]
+    if s.get("group_size") == group_size:
+        return s["zero_std_fraction"]
+    raise SystemExit(f"results lack group size {group_size}; re-run evaluate.py with --reward-samples >= {group_size}")
+
+
+def select_difficulty(paths, group_size):
     models = [(read_json(p)["model"], read_json(p)["tasks"]["reward"]) for p in paths]
     lo, hi = config.REWARD_RANGE
-    print(f"gate: {lo} <= mean reward <= {hi} and zero_std <= {config.MAX_ZERO_STD_FRACTION} for EVERY model\n")
+    print(f"gate: {lo} <= mean reward <= {hi} and zero_std (groups of {group_size}) <= "
+          f"{config.MAX_ZERO_STD_FRACTION} for EVERY model\n")
     print(f"{'difficulty':<10} {'model':<18} {'reward':>7} {'zero_std':>9} {'parse':>7}  ok")
     eligible = {}
     for d in config.DIFFICULTIES:
@@ -33,9 +44,10 @@ def select_difficulty(paths):
             if d not in rew:
                 continue
             s = rew[d]
-            ok = lo <= s["mean_reward"] <= hi and s["zero_std_fraction"] <= config.MAX_ZERO_STD_FRACTION
+            zs = zero_std_at(s, group_size)
+            ok = lo <= s["mean_reward"] <= hi and zs <= config.MAX_ZERO_STD_FRACTION
             warn = "" if s["format_parse_rate"] >= config.MIN_PARSE_RATE else "  (parse rate low: reward mixes format and arithmetic)"
-            print(f"{d:<10} {name:<18} {fmt(s['mean_reward']):>7} {fmt(s['zero_std_fraction']):>9} "
+            print(f"{d:<10} {name:<18} {fmt(s['mean_reward']):>7} {fmt(zs):>9} "
                   f"{fmt(s['format_parse_rate']):>7}  {'yes' if ok else 'NO'}{warn}")
             oks.append(ok)
             devs.append(abs(s["mean_reward"] - 0.5))
@@ -152,12 +164,14 @@ def main():
     sub = parser.add_subparsers(dest="cmd", required=True)
     p1 = sub.add_parser("difficulty")
     p1.add_argument("results", nargs="+", help="evaluate.py outputs containing the 'reward' task")
+    p1.add_argument("--group-size", type=int, default=config.NUM_GENERATIONS,
+                    help="GRPO group size to judge zero-signal groups at (default: num_generations)")
     p2 = sub.add_parser("starts")
     p2.add_argument("--difficulty", choices=list(config.DIFFICULTIES), required=True)
     p2.add_argument("--grid-dir")
     args = parser.parse_args()
     if args.cmd == "difficulty":
-        select_difficulty(args.results)
+        select_difficulty(args.results, args.group_size)
     else:
         select_starts(args.difficulty, args.grid_dir or os.path.join("results", args.difficulty, "sft_grid"))
 

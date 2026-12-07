@@ -43,6 +43,46 @@ def test_evaluate_does_not_reuse_stale_outputs(tmp_path):
     assert not ev.is_complete(str(done), ["conflict", "agree"], ["L1"], {"a": "1"}, {})
 
 
+def _load_script(name):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(f"{name}_script", os.path.join(ROOT, "scripts", f"{name}.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_evaluate_redoes_outputs_with_different_sampling(tmp_path):
+    import json
+
+    ev = _load_script("evaluate")
+    out = tmp_path / "base.json"
+    out.write_text(json.dumps({"tasks": {"reward": {"L1": {}}}, "calibration_sha256": {"L1": "h"},
+                               "settings": {"temperature": 0.9, "top_p": 0.95, "top_k": 50, "reward_samples": 8}}))
+    same = {"temperature": 0.9, "top_p": 0.95, "top_k": 50, "reward_samples": 8}
+    assert ev.is_complete(str(out), ["reward"], ["L1"], None, {"L1": "h"}, same)
+    assert not ev.is_complete(str(out), ["reward"], ["L1"], None, {"L1": "h"}, {**same, "temperature": 1.2})
+    assert not ev.is_complete(str(out), ["reward"], ["L1"], None, {"L1": "h"}, {**same, "reward_samples": 16})
+
+
+def test_sampling_overrides_only_touch_what_is_given():
+    from rl_strategy import config
+    from rl_strategy.evaluation import sampling_params
+
+    assert sampling_params() == {"temperature": config.TEMPERATURE, "top_p": config.TOP_P, "top_k": config.TOP_K}
+    assert sampling_params({"temperature": 1.2, "top_k": 0, "top_p": None}) == {
+        "temperature": 1.2, "top_p": config.TOP_P, "top_k": 0}
+
+
+def test_choose_zero_std_at_group_size():
+    ch = _load_script("choose")
+    s = {"group_size": 16, "zero_std_fraction": 0.2, "zero_std_by_group_size": {"8": 0.5, "16": 0.2}}
+    assert ch.zero_std_at(s, 8) == 0.5 and ch.zero_std_at(s, 16) == 0.2
+    assert ch.zero_std_at({"group_size": 8, "zero_std_fraction": 0.9}, 8) == 0.9  # older outputs
+    with pytest.raises(SystemExit):
+        ch.zero_std_at({"group_size": 8, "zero_std_fraction": 0.9}, 16)
+
+
 @pytest.mark.parametrize("script", SCRIPTS, ids=os.path.basename)
 def test_script_help(script):
     out = subprocess.run([sys.executable, script, "--help"], capture_output=True, text=True, cwd=ROOT,
