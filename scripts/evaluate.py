@@ -1,25 +1,31 @@
 """Evaluate the base model and/or LoRA adapters with ONE resident base model. Run from the repo root.
 
 Tasks
-    conflict   sampled conflict behaviour (parse / classifiable / order-conditional KITE rates)
-    agree      sampled agree accuracy
-    logprob    teacher-forced KITE-vs-LAMP margin on conflict_eval + log p(correct) on agree_eval
-    reward     GRPO-style reward check: 8 samples on each data/calibration/<d>.jsonl prompt
+    conflict      sampled conflict behaviour (parse / classifiable / order-conditional KITE rates)
+    agree         sampled accuracy on the UNFILTERED agree_eval set (general arithmetic competence)
+    logprob       teacher-forced KITE-vs-LAMP margin on conflict_eval (primary strategy readout)
+                  + log p(correct) on agree_eval
+    train_reward  GRPO-style reward on the frozen boundary-filtered training set (rl_train_filtered.jsonl),
+                  --train-reward-samples per prompt; 16 for the launch-gate confirmation
+    reward        calibration diagnostic: samples on each data/calibration/<level>.jsonl prompt
 
 Models
     --models base A70=runs/L3/sft/A70/final B70=runs/L3/sft/B70/final
+    --starts                          -> A and B from results/<d>/selected_starts.json
     --run-dir runs/L3/grpo_A          -> step_0 (the run's start adapter) + every checkpoint-N,
                                          with LoRA displacement from step_0
 
-Existing outputs are reused only if they cover every requested task / difficulty on the same data
-(hashes recorded in each output); otherwise the model is re-evaluated. --overwrite forces it.
+Existing outputs are reused only if they cover every requested task / level with the same settings
+on the same data files (hashes recorded in each output); otherwise the model is re-evaluated.
+--overwrite forces it.
 
 Examples
-    # stage-one difficulty calibration on the base model
-    uv run python scripts/evaluate.py --models base --tasks reward --out-dir results/reward_check
+    # launch-gate confirmation of the filtered set (fresh seed, two 8-sample groups per prompt)
+    CUDA_VISIBLE_DEVICES=0 uv run python scripts/evaluate.py --difficulty L3 --starts \
+        --tasks train_reward --train-reward-samples 16 --out-dir results/L3/confirm
     # one GRPO trajectory, split over 3 GPUs (run three processes with --shard 0/1/2)
     CUDA_VISIBLE_DEVICES=1 uv run python scripts/evaluate.py --difficulty L3 --run-dir runs/L3/grpo_A \
-        --tasks conflict agree logprob --shard 1 --num-shards 3
+        --tasks conflict agree logprob train_reward --shard 1 --num-shards 3
 """
 
 import argparse
@@ -31,9 +37,11 @@ import time
 
 from rl_strategy import config
 from rl_strategy.adapters import displacement
-from rl_strategy.data import read_jsonl
+from rl_strategy.data import FILTERED_FILE, read_jsonl
 from rl_strategy.evaluation import (
+    SEED_TRAIN_REWARD,
     ModelHost,
+    effective_sampling,
     sampling_params,
     task_agree,
     task_conflict,
@@ -42,7 +50,14 @@ from rl_strategy.evaluation import (
 )
 from rl_strategy.provenance import git_state, now_iso, package_versions, read_json, sha256_file, write_json
 
-TASKS = ("conflict", "agree", "logprob", "reward")
+TASKS = ("conflict", "agree", "logprob", "train_reward", "reward")
+# data/<d>/ files each task reads; their hashes decide whether an existing output is still valid
+TASK_FILES = {
+    "conflict": ("conflict_eval.jsonl",),
+    "agree": ("agree_eval.jsonl",),
+    "logprob": ("conflict_eval.jsonl", "agree_eval.jsonl"),
+    "train_reward": (FILTERED_FILE,),
+}
 
 
 def parse_model_specs(specs):
@@ -58,12 +73,19 @@ def parse_model_specs(specs):
     return out
 
 
-def is_complete(path, tasks, reward_difficulties, data_hashes, calib_hashes, settings=None):
-    """An existing output counts as done only if it covers every requested task/difficulty on the same data
-    with the same sampling settings."""
+def adapter_sha256(path):
+    return None if path is None else sha256_file(os.path.join(path, "adapter_model.safetensors"))
+
+
+def is_complete(path, tasks, reward_difficulties, data_hashes, calib_hashes, settings=None, adapter=None):
+    """An existing output counts as done only if it covers every requested task/difficulty with the same
+    settings, every data file the requested tasks read has the hash recorded in it, and (when `adapter`
+    = (path, sha256) is given) it was produced by that exact adapter."""
     if not os.path.exists(path):
         return False
     s = read_json(path)
+    if adapter is not None and (s.get("adapter"), s.get("adapter_sha256")) != tuple(adapter):
+        return False
     for key, value in (settings or {}).items():
         if s.get("settings", {}).get(key) != value:
             return False
@@ -75,9 +97,18 @@ def is_complete(path, tasks, reward_difficulties, data_hashes, calib_hashes, set
             return False
         if s.get("calibration_sha256", {}) != calib_hashes:
             return False
-    if data_hashes is not None and s.get("data_sha256") != data_hashes:
+    stored = s.get("data_sha256") or {}
+    if data_hashes and any(stored.get(name) != h for name, h in data_hashes.items()):
         return False
     return True
+
+
+def selected_starts(difficulty):
+    path = os.path.join("results", difficulty, "selected_starts.json")
+    if not os.path.exists(path):
+        raise SystemExit(f"{path} missing: run choose.py starts first")
+    sel = read_json(path)
+    return [("A", sel["A_START"]), ("B", sel["B_START"])]
 
 
 def expand_run_dir(run_dir):
@@ -98,6 +129,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--difficulty", choices=list(config.DIFFICULTIES))
     parser.add_argument("--models", nargs="*", default=[])
+    parser.add_argument("--starts", action="store_true", help="add A and B from results/<d>/selected_starts.json")
     parser.add_argument("--run-dir")
     parser.add_argument("--tasks", nargs="+", choices=TASKS, required=True)
     parser.add_argument("--reward-difficulties", nargs="+", default=list(config.DIFFICULTIES),
@@ -105,6 +137,7 @@ def main():
     parser.add_argument("--out-dir")
     parser.add_argument("--conflict-samples", type=int, default=config.EVAL_CONFLICT_SAMPLES)
     parser.add_argument("--agree-samples", type=int, default=config.EVAL_AGREE_SAMPLES)
+    parser.add_argument("--train-reward-samples", type=int, default=config.TRAIN_REWARD_SAMPLES)
     parser.add_argument("--reward-samples", type=int, default=config.REWARD_CHECK_SAMPLES)
     parser.add_argument("--batch-prompts", type=int, default=64,
                         help="prompts per generate() call (x samples = sequences)")
@@ -119,9 +152,9 @@ def main():
     diag.add_argument("--top-k", type=int, help="0 disables top-k")
     args = parser.parse_args()
 
-    needs_difficulty = {"conflict", "agree", "logprob"} & set(args.tasks)
-    if needs_difficulty and not args.difficulty:
-        parser.error(f"--difficulty is required for tasks {sorted(needs_difficulty)}")
+    needs_difficulty = set(TASK_FILES) & set(args.tasks)
+    if (needs_difficulty or args.starts) and not args.difficulty:
+        parser.error(f"--difficulty is required for --starts and for tasks {sorted(TASK_FILES)}")
     overrides = {k: v for k, v in (("temperature", args.temperature), ("top_p", args.top_p),
                                    ("top_k", args.top_k)) if v is not None}
     if overrides and set(args.tasks) != {"reward"}:
@@ -130,6 +163,7 @@ def main():
     expected_settings = dict(sampling)
     for task, key, value in (("conflict", "conflict_samples", args.conflict_samples),
                              ("agree", "agree_samples", args.agree_samples),
+                             ("train_reward", "train_reward_samples", args.train_reward_samples),
                              ("reward", "reward_samples", args.reward_samples)):
         if task in args.tasks:
             expected_settings[key] = value
@@ -137,6 +171,8 @@ def main():
     start_adapter = None
     run_meta = None
     models = parse_model_specs(args.models)
+    if args.starts:
+        models += selected_starts(args.difficulty)
     if args.run_dir:
         run_models, start_adapter, run_meta = expand_run_dir(args.run_dir)
         models += run_models
@@ -149,13 +185,21 @@ def main():
         parser.error("--out-dir is required with --models")
 
     data = {}
-    data_hashes = None
+    data_hashes = {}
     if needs_difficulty:
         base = os.path.join("data", args.difficulty)
-        data["conflict"] = read_jsonl(os.path.join(base, "conflict_eval.jsonl"))
-        data["agree"] = read_jsonl(os.path.join(base, "agree_eval.jsonl"))
-        data_meta_path = os.path.join(base, "data_meta.json")
-        data_hashes = read_json(data_meta_path)["sha256"] if os.path.exists(data_meta_path) else None
+        files = sorted({f for t in needs_difficulty for f in TASK_FILES[t]})
+        missing = [f for f in files if not os.path.exists(os.path.join(base, f))]
+        if missing:
+            parser.error(f"missing {missing} in {base}" + (" (run screen.py select first)"
+                                                            if FILTERED_FILE in missing else ""))
+        data_hashes = {f: sha256_file(os.path.join(base, f)) for f in files}
+        if {"conflict", "logprob"} & needs_difficulty:
+            data["conflict"] = read_jsonl(os.path.join(base, "conflict_eval.jsonl"))
+        if {"agree", "logprob"} & needs_difficulty:
+            data["agree"] = read_jsonl(os.path.join(base, "agree_eval.jsonl"))
+        if "train_reward" in needs_difficulty:
+            data["train_reward"] = read_jsonl(os.path.join(base, FILTERED_FILE))
     calib_hashes = {}
     if "reward" in args.tasks:
         data["reward"] = {}
@@ -165,11 +209,12 @@ def main():
             calib_hashes[d] = sha256_file(path)
 
     models = models[args.shard::args.num_shards]
+    shas = {name: adapter_sha256(path) for name, path in models}
     todo = [
         (name, path) for name, path in models
         if args.overwrite or not is_complete(os.path.join(args.out_dir, f"{name}.json"), args.tasks,
                                              args.reward_difficulties, data_hashes, calib_hashes,
-                                             expected_settings)
+                                             expected_settings, adapter=(path, shas[name]))
     ]
     print(f"{len(todo)} model(s) to evaluate on shard {args.shard}/{args.num_shards}: {[n for n, _ in todo]}")
     if not todo:
@@ -183,6 +228,7 @@ def main():
         summary = {
             "model": name,
             "adapter": path,
+            "adapter_sha256": shas[name],
             "difficulty": args.difficulty,
             "run_dir": args.run_dir,
             "run_kind": run_meta.get("kind") if run_meta else None,
@@ -194,6 +240,7 @@ def main():
             "settings": {
                 "conflict_samples": args.conflict_samples,
                 "agree_samples": args.agree_samples,
+                "train_reward_samples": args.train_reward_samples,
                 "reward_samples": args.reward_samples,
                 **sampling,
                 "sampling_override": bool(overrides),
@@ -211,6 +258,8 @@ def main():
                 )
         records = []
         with host.activate(path) as model:
+            if not overrides:
+                summary["settings"]["effective_sampling"] = effective_sampling(model, tok)
             if "conflict" in args.tasks:
                 s, r = task_conflict(model, tok, data["conflict"], n=args.conflict_samples,
                                      device=args.device, batch_prompts=args.batch_prompts)
@@ -225,6 +274,12 @@ def main():
                 s, r = task_logprob(model, tok, data["conflict"], data["agree"],
                                     device=args.device, batch_size=args.logprob_batch)
                 summary["tasks"]["logprob"] = s
+                records += r
+            if "train_reward" in args.tasks:
+                s, r = task_reward(model, tok, data["train_reward"], n=args.train_reward_samples,
+                                   device=args.device, batch_prompts=max(1, args.batch_prompts // 2),
+                                   label="train", seed=SEED_TRAIN_REWARD)
+                summary["tasks"]["train_reward"] = s
                 records += r
             if "reward" in args.tasks:
                 summary["tasks"]["reward"] = {}
@@ -245,6 +300,12 @@ def main():
         print(f"[{name}] {summary['seconds']}s", json.dumps(brief.get("conflict", {}), default=str)[:400])
         if "agree" in brief:
             print(f"[{name}] agree accuracy={brief['agree']['accuracy']:.3f}")
+        if "logprob" in brief:
+            print(f"[{name}] log-prob margin KITE-LAMP={brief['logprob']['conflict']['mean_margin_total']:+.3f}")
+        if "train_reward" in brief:
+            s = brief["train_reward"]
+            by_size = " ".join(f"zero_std@{k}={v:.3f}" for k, v in s["zero_std_by_group_size"].items())
+            print(f"[{name}] train_reward mean={s['mean_reward']:.3f} {by_size} parse={s['format_parse_rate']:.3f}")
         if "reward" in summary["tasks"]:
             print(f"[{name}] sampling: T={sampling['temperature']} top_p={sampling['top_p']} "
                   f"top_k={sampling['top_k']} samples/prompt={args.reward_samples}")

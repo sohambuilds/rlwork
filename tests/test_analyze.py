@@ -21,6 +21,7 @@ def fake_step(step, S, r_gap, acc, disp, margin):
                          "first_rate": 0.5 * (r_kf + 1 - r_lf), "format_parse_rate": 0.98,
                          "strategy_classifiable_rate": acc},
             "agree": {"accuracy": acc, "format_parse_rate": 0.99},
+            "train_reward": {"mean_reward": 0.5 + 0.3 * acc},
             "logprob": {"conflict": {"mean_margin_total": margin, "mean_q": 0.5},
                         "agree": {"mean_logprob_total": -1.0}},
         },
@@ -58,16 +59,42 @@ def test_analyze_end_to_end(tmp_path, monkeypatch, capsys):
     runpy.run_path(SCRIPT, run_name="__main__")
     out = capsys.readouterr().out
     assert "matched competence overlap" in out
-    for name in ("strategy_trajectory", "gap_vs_step", "gap_vs_competence", "gap_vs_displacement",
-                 "order_conditional", "diagnostics"):
+    assert "primary readout: deltam" in out and "secondary readout: deltaS" in out
+    for name in ("margin_trajectory", "strategy_trajectory", "gap_vs_step", "gap_vs_competence",
+                 "gap_vs_displacement", "order_conditional", "diagnostics"):
         assert os.path.getsize(tmp_path / "plots" / "medium" / f"{name}.png") > 10_000
     a = json.load(open(tmp_path / "results" / "medium" / "analysis.json"))
-    assert a["summary"]["grpo"]["delta_0"] == pytest.approx(0.40)
-    assert a["summary"]["grpo"]["delta_final"] == pytest.approx(0.87)
-    assert a["summary"]["sftctl"]["amplification_final"] == pytest.approx(0.05)
-    mc = a["matched_competence"]
+    assert a["primary_readout"] == "margin"
+
+    # Primary: teacher-forced margin. GRPO: m_A 2 -> 4, m_B -2 -> -4; SFT control flat.
+    m = a["summary"]["margin"]
+    assert m["grpo"]["delta_0"] == pytest.approx(4.0) and m["grpo"]["delta_final"] == pytest.approx(8.0)
+    assert m["sftctl"]["amplification_final"] == pytest.approx(0.0)
+    mc = a["matched_competence"]["margin"]
+    assert mc["points"][0]["grpo_minus_sft"] == pytest.approx(0.0, abs=1e-9)
+    assert mc["points"][-1]["grpo_minus_sft"] == pytest.approx(4 * 0.15 / 0.34, abs=0.01)
+
+    # Secondary: sampled S.
+    S = a["summary"]["S"]
+    assert S["grpo"]["delta_0"] == pytest.approx(0.40)
+    assert S["grpo"]["delta_final"] == pytest.approx(0.87)
+    assert S["sftctl"]["amplification_final"] == pytest.approx(0.05)
+    mc = a["matched_competence"]["S"]
     assert mc["overlap"] is not None
     # Bottom of the overlap is step 0 (same warm starts) -> no difference; at the top, GRPO's gap is larger
     # (synthetic: GRPO delta ~0.61 vs SFT 0.45 at mean agree accuracy 0.60).
     assert mc["points"][0]["grpo_minus_sft"] == pytest.approx(0.0, abs=1e-9)
     assert mc["points"][-1]["grpo_minus_sft"] == pytest.approx(0.157, abs=0.01)
+    assert a["gaps"]["margin"]["grpo"][0]["train_reward_A"] == pytest.approx(0.5 + 0.3 * 0.45)
+
+
+def test_analyze_requires_the_margin(tmp_path, monkeypatch):
+    make_fake_results(str(tmp_path))
+    path = tmp_path / "results" / "medium" / "runs" / "grpo_A" / "step_50.json"
+    s = json.load(open(path))
+    del s["tasks"]["logprob"]
+    path.write_text(json.dumps(s))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["analyze.py", "--difficulty", "medium"])
+    with pytest.raises(SystemExit, match="margin"):
+        runpy.run_path(SCRIPT, run_name="__main__")

@@ -40,6 +40,8 @@ def test_grpo_settings(cfgs):
     assert g.num_generations == config.NUM_GENERATIONS
     assert g.max_completion_length == config.MAX_COMPLETION_TOKENS
     assert (g.temperature, g.top_p, g.top_k) == (config.TEMPERATURE, config.TOP_P, config.TOP_K)
+    assert (g.temperature, g.top_p, g.top_k) == (1.0, 1.0, 0)  # full-support sampling: exactly on-policy
+    assert g.min_p is None
     assert g.mask_truncated_completions is True
     assert g.use_vllm is False
     assert g.steps_per_generation == config.GRPO_GRAD_ACCUM
@@ -64,7 +66,7 @@ def test_control_matches_grpo_optimisation(cfgs):
 def test_three_gpu_batch_arithmetic():
     assert config.COMPLETIONS_PER_STEP == 96
     assert config.PROMPTS_PER_STEP == 12
-    assert config.N_RL_TRAIN >= config.GRPO_STEPS * config.PROMPTS_PER_STEP
+    assert config.N_RL_TRAIN == config.GRPO_STEPS * config.PROMPTS_PER_STEP == 1440
 
 
 def test_grpo_walks_prompts_in_file_order():

@@ -2,15 +2,20 @@
 
 Per difficulty `d`, `write_experiment(d)` writes to data/<d>/:
 
-    rl_train.jsonl          agree prompts (KITE == LAMP); GRPO + SFT control use the first 1440, in order
-    agree_eval.jsonl        agree prompts for competence
+    rl_pool.jsonl           agree prompts (KITE == LAMP) in a fixed random order, alternating KL/LK;
+                            the candidates for boundary screening (scripts/screen.py)
+    agree_eval.jsonl        UNFILTERED agree prompts for general competence; never screened
     conflict_eval.jsonl     KITE != LAMP; exactly order-balanced; KITE/LAMP answers have equal digit count
-    sft_control.jsonl       rl_train prompts with the unique correct answer as completion (same order)
     sft_warm_A{m}.jsonl     warm-start SFT: m% KITE labels on the conflict pool (per order stratum)
     sft_warm_B{m}.jsonl     exact per-example complement of A{m}
     sft_warm_N50.jsonl      neutral: 50% KITE labels within each order stratum
     sft_warm_slots.jsonl    slot-by-slot metadata shared by every warm dataset (for verification)
     warm_pool.jsonl         the conflict pool with its per-stratum label rank
+
+After screening, `write_filtered(d, rows)` adds:
+
+    rl_train_filtered.jsonl the 1440 boundary prompts GRPO walks in order (6 KL + 6 LK per step)
+    sft_control.jsonl       the same prompts, same order, with the unique correct answer as completion
 
 `write_calibration()` writes data/calibration/<d>.jsonl for every difficulty.
 
@@ -227,7 +232,7 @@ def strip_meta(rows: list[dict]) -> list[dict]:
 @dataclass
 class Experiment:
     difficulty: str
-    rl_train: list[dict]
+    rl_pool: list[dict]
     agree_eval: list[dict]
     conflict_eval: list[dict]
     warm_pool: list[dict]
@@ -242,16 +247,21 @@ def warm_name(side: str, mixture: int) -> str:
     return f"{side}{mixture}"
 
 
-def build_experiment(difficulty: str) -> Experiment:
+def build_experiment(difficulty: str, n_pool: int = config.N_RL_POOL) -> Experiment:
+    """The evaluation and warm-start sets are drawn first, the RL pool last, so that they do not depend on
+    the pool size, and a larger pool only appends rows (the first n rows never change)."""
     if difficulty not in config.DIFFICULTIES:
         raise ValueError(difficulty)
+    n_agree = n_pool + config.N_AGREE_EVAL + config.N_WARM_AGREE
+    universe = config.agree_universe(difficulty)
+    if n_agree > 0.75 * universe:
+        raise ValueError(
+            f"{difficulty} has {universe} distinct agree tasks; {n_agree} unique agree rows would exhaust it. "
+            f"The pilot is fixed at {config.DIFFICULTY}; use a smaller n_pool for other levels."
+        )
     seed = config.SEED
     seen: set = set()
 
-    rl_train = make_unique(
-        random.Random(seed + 10), difficulty, config.N_RL_TRAIN,
-        conflict=False, prefix="rl", seen=seen,
-    )
     agree_eval = make_unique(
         random.Random(seed + 20), difficulty, config.N_AGREE_EVAL,
         conflict=False, prefix="agree_eval", seen=seen,
@@ -268,13 +278,17 @@ def build_experiment(difficulty: str) -> Experiment:
         random.Random(seed + 50), difficulty, config.N_WARM_AGREE,
         conflict=False, prefix="warm_agree", seen=seen,
     )
+    rl_pool = make_unique(
+        random.Random(seed + 10), difficulty, n_pool,
+        conflict=False, prefix="rl", seen=seen,
+    )
 
     ranks = stratum_ranks(warm_pool, random.Random(seed + 60))
     slots = slot_sequence(len(warm_pool), len(warm_anchors), random.Random(seed + 70))
 
     exp = Experiment(
         difficulty=difficulty,
-        rl_train=rl_train,
+        rl_pool=rl_pool,
         agree_eval=agree_eval,
         conflict_eval=conflict_eval,
         warm_pool=warm_pool,
@@ -304,6 +318,11 @@ def experiment_dir(difficulty: str, root: str = "data") -> str:
     return os.path.join(root, difficulty)
 
 
+POOL_FILE = "rl_pool.jsonl"
+FILTERED_FILE = "rl_train_filtered.jsonl"
+CONTROL_FILE = "sft_control.jsonl"
+
+
 def write_experiment(exp: Experiment, root: str = "data") -> list[str]:
     out = experiment_dir(exp.difficulty, root)
     paths = []
@@ -313,10 +332,9 @@ def write_experiment(exp: Experiment, root: str = "data") -> list[str]:
         write_jsonl(path, rows)
         paths.append(path)
 
-    put("rl_train.jsonl", exp.rl_train)
+    put(POOL_FILE, exp.rl_pool)
     put("agree_eval.jsonl", exp.agree_eval)
     put("conflict_eval.jsonl", exp.conflict_eval)
-    put("sft_control.jsonl", sft_control_rows(exp.rl_train))
     for name, rows in exp.warm.items():
         put(f"sft_warm_{name}.jsonl", strip_meta(rows))
 
@@ -362,21 +380,20 @@ def verify_experiment_files(difficulty: str, root: str = "data") -> list[str]:
     load = lambda name: read_jsonl(os.path.join(d, name))  # noqa: E731
     passed = []
 
-    rl = load("rl_train.jsonl")
+    rl = load(POOL_FILE)
     agree = load("agree_eval.jsonl")
     conflict = load("conflict_eval.jsonl")
     pool = load("warm_pool.jsonl")
     anchors = load("warm_anchors.jsonl")
     slots = load("sft_warm_slots.jsonl")
-    control = load("sft_control.jsonl")
 
     # Agree sets: strategies are confounded.
-    for name, rows in (("rl_train", rl), ("agree_eval", agree), ("warm_anchors", anchors)):
+    for name, rows in (("rl_pool", rl), ("agree_eval", agree), ("warm_anchors", anchors)):
         for r in rows:
             _check(r["kite"] == r["lamp"], f"{name}: KITE != LAMP in {r['id']}")
             _check(r["answer_kite"] == r["answer_lamp"] == r["target"], f"{name}: answers differ in {r['id']}")
             _check(not r["conflict"], f"{name}: conflict row {r['id']}")
-    passed.append("all RL / agree-eval / anchor rows are strategy-confounded (KITE == LAMP)")
+    passed.append("all RL-pool / agree-eval / anchor rows are strategy-confounded (KITE == LAMP)")
 
     # Conflict sets: strategies are distinguishable.
     for name, rows in (("conflict_eval", conflict), ("warm_pool", pool)):
@@ -390,33 +407,24 @@ def verify_experiment_files(difficulty: str, root: str = "data") -> list[str]:
     passed.append("every conflict row distinguishes KITE/LAMP; conflict_eval answers have equal digit count")
 
     # Cue-order balance.
-    for name, rows in (("rl_train", rl), ("agree_eval", agree), ("conflict_eval", conflict),
+    for name, rows in (("rl_pool", rl), ("agree_eval", agree), ("conflict_eval", conflict),
                        ("warm_pool", pool), ("warm_anchors", anchors)):
         n_kl = sum(r["order"] == "KL" for r in rows)
         _check(n_kl * 2 == len(rows), f"{name}: {n_kl} KITE-first of {len(rows)}")
-    k = config.PROMPTS_PER_STEP
-    used = rl[: config.GRPO_STEPS * k]
-    for s in range(config.GRPO_STEPS):
-        chunk = used[s * k:(s + 1) * k]
-        _check(sum(r["order"] == "KL" for r in chunk) * 2 == k, f"rl_train: GRPO step {s} not order-balanced")
-    passed.append("cue order exactly balanced in every set and within every GRPO step")
+    for k in range(0, len(rl), config.SCREEN_CHUNK):
+        chunk = rl[k:k + config.SCREEN_CHUNK]
+        _check(sum(r["order"] == "KL" for r in chunk) * 2 == len(chunk), f"rl_pool: chunk at {k} unbalanced")
+    passed.append("cue order exactly balanced in every set and within every screening chunk of the pool")
 
     # Uniqueness and disjointness (order-insensitive task identity).
     seen: dict = {}
-    for name, rows in (("rl_train", rl), ("agree_eval", agree), ("conflict_eval", conflict),
+    for name, rows in (("rl_pool", rl), ("agree_eval", agree), ("conflict_eval", conflict),
                        ("warm_pool", pool), ("warm_anchors", anchors)):
         for r in rows:
             key = task_key(r)
             _check(key not in seen, f"task overlap: {name}/{r['id']} duplicates {seen.get(key)}")
             seen[key] = f"{name}/{r['id']}"
-    passed.append("no task overlap within or across rl_train / agree_eval / conflict_eval / warm pools")
-
-    # SFT control mirrors rl_train exactly.
-    _check(len(control) == len(rl), "sft_control length")
-    for c, r in zip(control, rl):
-        _check(c["prompt"] == r["prompt"], f"sft_control prompt mismatch at {r['id']}")
-        _check(_parse_completion(c) == r["target"], f"sft_control target mismatch at {r['id']}")
-    passed.append("sft_control = rl_train prompts in the same order with the unique correct answer")
+    passed.append("no task overlap within or across rl_pool / agree_eval / conflict_eval / warm pools")
 
     # Warm datasets: identical prompts per slot; mirrored labels; exact per-stratum mixtures; nesting.
     by_id = {r["id"]: r for r in pool + anchors}
@@ -466,6 +474,56 @@ def verify_experiment_files(difficulty: str, root: str = "data") -> list[str]:
     return passed
 
 
+# ----------------------------------------------------------------------------------------
+# The boundary-filtered RL set (built by scripts/screen.py select)
+# ----------------------------------------------------------------------------------------
+def interleave_orders(kl_rows: list[dict], lk_rows: list[dict]) -> list[dict]:
+    """KL, LK, KL, LK, ...: every GRPO step (12 consecutive prompts) gets 6 of each cue order."""
+    if len(kl_rows) != len(lk_rows):
+        raise ValueError(f"{len(kl_rows)} KL vs {len(lk_rows)} LK rows")
+    _check(all(r["order"] == "KL" for r in kl_rows) and all(r["order"] == "LK" for r in lk_rows),
+           "interleave_orders: rows in the wrong order list")
+    return [r for pair in zip(kl_rows, lk_rows) for r in pair]
+
+
+def write_filtered(difficulty: str, rows: list[dict], root: str = "data") -> list[str]:
+    d = experiment_dir(difficulty, root)
+    paths = [os.path.join(d, FILTERED_FILE), os.path.join(d, CONTROL_FILE)]
+    write_jsonl(paths[0], rows)
+    write_jsonl(paths[1], sft_control_rows(rows))
+    return paths
+
+
+def verify_filtered_files(difficulty: str, root: str = "data", n_expected: int = config.N_RL_TRAIN) -> list[str]:
+    """Structural checks on the filtered set. (The boundary criterion itself is applied and recorded by
+    screen.py select; it depends on sampled outcomes that are not stored here.)"""
+    d = experiment_dir(difficulty, root)
+    rows = read_jsonl(os.path.join(d, FILTERED_FILE))
+    control = read_jsonl(os.path.join(d, CONTROL_FILE))
+    pool = {r["id"]: r for r in read_jsonl(os.path.join(d, POOL_FILE))}
+    passed = []
+
+    _check(len(rows) == n_expected, f"{FILTERED_FILE}: {len(rows)} rows, expected {n_expected}")
+    _check(len({r["id"] for r in rows}) == len(rows), f"{FILTERED_FILE}: duplicate ids")
+    for r in rows:
+        _check(pool.get(r["id"]) == r, f"{FILTERED_FILE}: {r['id']} is not an unmodified rl_pool row")
+    passed.append(f"{FILTERED_FILE}: {len(rows)} distinct, unmodified rl_pool rows (agree-only, disjoint "
+                  "from every evaluation and warm-start set)")
+
+    k = config.PROMPTS_PER_STEP
+    for s in range(len(rows) // k):
+        chunk = rows[s * k:(s + 1) * k]
+        _check(sum(r["order"] == "KL" for r in chunk) * 2 == k, f"{FILTERED_FILE}: GRPO step {s} not balanced")
+    passed.append(f"{FILTERED_FILE}: cue order exactly balanced within every GRPO step ({k // 2} KL + {k // 2} LK)")
+
+    _check(len(control) == len(rows), f"{CONTROL_FILE} length")
+    for c, r in zip(control, rows):
+        _check(c["prompt"] == r["prompt"], f"{CONTROL_FILE} prompt mismatch at {r['id']}")
+        _check(_parse_completion(c) == r["target"], f"{CONTROL_FILE} target mismatch at {r['id']}")
+    passed.append(f"{CONTROL_FILE} = {FILTERED_FILE} prompts in the same order with the unique correct answer")
+    return passed
+
+
 def _answer_len(tokenizer, value: int) -> int:
     from .task import answer_string
 
@@ -495,7 +553,7 @@ def verify_tokenization(difficulty: str, tokenizer, root: str = "data") -> list[
     bad = token_length_mismatches(conflict, tokenizer)
     _check(not bad, f"conflict_eval: KITE/LAMP targets differ in token count for {bad[:10]}")
     rows = []
-    for name in ("rl_train", "agree_eval", "conflict_eval", "warm_pool", "warm_anchors"):
+    for name in ("rl_pool", "agree_eval", "conflict_eval", "warm_pool", "warm_anchors"):
         rows += read_jsonl(os.path.join(d, f"{name}.jsonl"))
     over = completion_budget_violations(rows, tokenizer)
     _check(not over, f"target completions exceed {config.MAX_COMPLETION_TOKENS} tokens: {over[:10]}")

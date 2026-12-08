@@ -95,17 +95,21 @@ def summarize_agree(records: list[dict]) -> dict:
     }
 
 
+def zero_std_blocks(groups: list[list[float]], k: int) -> float | None:
+    """Fraction of all-identical GRPO groups of size k, estimated over every disjoint block of k samples
+    (16 samples per prompt -> two independent 8-sample groups per prompt)."""
+    blocks = [g[i:i + k] for g in groups for i in range(0, len(g) - k + 1, k)]
+    return _ratio(sum(len(set(b)) == 1 for b in blocks), len(blocks))
+
+
 def summarize_reward_groups(groups: list[list[float]], parsed_flags: list[list[bool]]) -> dict:
-    """One group per prompt (8 samples, as in a GRPO group)."""
+    """One group of samples per prompt."""
     flat = [x for g in groups for x in g]
     flat_parsed = [x for g in parsed_flags for x in g]
     zero_std = sum(len(set(g)) == 1 for g in groups)
     size = len(groups[0]) if groups else 0
-    # What a GRPO group of k samples would see, using the first k samples of each group.
-    by_size = {
-        str(k): _ratio(sum(len(set(g[:k])) == 1 for g in groups), len(groups))
-        for k in (4, 8, 16, 32) if k <= size
-    }
+    # What a GRPO group of k samples would see.
+    by_size = {str(k): zero_std_blocks(groups, k) for k in (4, 8, 16, 32) if k <= size}
     histogram = {str(c): 0 for c in range(size + 1)}
     for g in groups:
         histogram[str(int(sum(g)))] += 1

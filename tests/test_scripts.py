@@ -65,6 +65,38 @@ def test_evaluate_redoes_outputs_with_different_sampling(tmp_path):
     assert not ev.is_complete(str(out), ["reward"], ["L1"], None, {"L1": "h"}, {**same, "reward_samples": 16})
 
 
+def test_evaluate_redoes_outputs_from_a_different_adapter(tmp_path):
+    """--starts writes A.json / B.json; re-chosen or retrained starts must not reuse them."""
+    import json
+
+    ev = _load_script("evaluate")
+    out = tmp_path / "A.json"
+    out.write_text(json.dumps({"tasks": {"train_reward": {}}, "adapter": "runs/L3/sft/A70/final",
+                               "adapter_sha256": "s1", "data_sha256": {"rl_train_filtered.jsonl": "f1"}}))
+    files = {"rl_train_filtered.jsonl": "f1"}
+    assert ev.is_complete(str(out), ["train_reward"], [], files, {}, adapter=("runs/L3/sft/A70/final", "s1"))
+    assert not ev.is_complete(str(out), ["train_reward"], [], files, {}, adapter=("runs/L3/sft/A80/final", "s1"))
+    assert not ev.is_complete(str(out), ["train_reward"], [], files, {}, adapter=("runs/L3/sft/A70/final", "s2"))
+    assert not ev.is_complete(str(out), ["train_reward"], [], {"rl_train_filtered.jsonl": "f2"}, {},
+                              adapter=("runs/L3/sft/A70/final", "s1"))
+
+
+def test_launch_gate_rules():
+    ch = _load_script("choose")
+
+    def r(mean, zs8, parse=0.98):
+        return {"mean_reward": mean, "group_size": 16, "zero_std_fraction": zs8 / 2,
+                "zero_std_by_group_size": {"8": zs8, "16": zs8 / 2}, "format_parse_rate": parse,
+                "n_groups": 1440}
+
+    fails, rows, gap = ch.launch_checks(r(0.50, 0.30), r(0.45, 0.40))
+    assert fails == [] and rows["A"]["signal_fraction"] == pytest.approx(0.70) and gap == pytest.approx(0.05)
+    assert any("outside" in f for f in ch.launch_checks(r(0.85, 0.3), r(0.80, 0.3))[0])
+    assert any("vary" in f for f in ch.launch_checks(r(0.5, 0.3), r(0.5, 0.6))[0])
+    assert any("reward A - reward B" in f for f in ch.launch_checks(r(0.68, 0.3), r(0.31, 0.3))[0])
+    assert any("parse" in f for f in ch.launch_checks(r(0.5, 0.3, parse=0.8), r(0.5, 0.3))[0])
+
+
 def test_sampling_overrides_only_touch_what_is_given():
     from rl_strategy import config
     from rl_strategy.evaluation import sampling_params

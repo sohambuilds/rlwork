@@ -5,48 +5,79 @@ import pytest
 
 from rl_strategy import config
 from rl_strategy.data import (
+    CONTROL_FILE,
+    FILTERED_FILE,
     KITE,
     LAMP,
     build_calibration,
     build_experiment,
+    interleave_orders,
     read_jsonl,
     task_key,
     verify_experiment_files,
+    verify_filtered_files,
     write_calibration,
     write_experiment,
+    write_filtered,
     write_jsonl,
 )
 from rl_strategy.provenance import sha256_file
 
+SMALL_POOL = 1800  # every level can supply this many distinct agree tasks; the real pool is L3-only
+
 
 @pytest.fixture(scope="module")
 def experiments():
-    return {d: build_experiment(d) for d in config.DIFFICULTIES}
+    return {d: build_experiment(d, n_pool=SMALL_POOL) for d in config.DIFFICULTIES}
+
+
+@pytest.fixture(scope="module")
+def full_l3():
+    return build_experiment(config.DIFFICULTY)
 
 
 @pytest.mark.parametrize("difficulty", list(config.DIFFICULTIES))
 def test_written_files_pass_verification(tmp_path, experiments, difficulty):
     write_experiment(experiments[difficulty], str(tmp_path))
     passed = verify_experiment_files(difficulty, str(tmp_path))
-    assert len(passed) == 6
+    assert len(passed) == 5
+
+
+def test_full_pilot_pool_passes_verification(tmp_path, full_l3):
+    write_experiment(full_l3, str(tmp_path))
+    assert len(verify_experiment_files(config.DIFFICULTY, str(tmp_path))) == 5
 
 
 def test_generation_is_deterministic_and_byte_stable(tmp_path):
-    a = build_experiment("L3")
-    b = build_experiment("L3")
-    assert json.dumps(a.rl_train) == json.dumps(b.rl_train)
+    a = build_experiment("L3", n_pool=SMALL_POOL)
+    b = build_experiment("L3", n_pool=SMALL_POOL)
+    assert json.dumps(a.rl_pool) == json.dumps(b.rl_pool)
     assert json.dumps(a.warm) == json.dumps(b.warm)
     write_experiment(a, str(tmp_path / "x"))
     write_experiment(b, str(tmp_path / "y"))
     for name in os.listdir(tmp_path / "x" / "L3"):
         assert sha256_file(str(tmp_path / "x" / "L3" / name)) == sha256_file(str(tmp_path / "y" / "L3" / name))
-    with open(tmp_path / "x" / "L3" / "rl_train.jsonl", "rb") as f:
+    with open(tmp_path / "x" / "L3" / "rl_pool.jsonl", "rb") as f:
         assert b"\r\n" not in f.read()
 
 
-def test_sizes(experiments):
+def test_larger_pool_only_appends(full_l3):
+    """Raising N_RL_POOL keeps every existing pool row (and screened chunk) valid; eval sets never change."""
+    small = build_experiment("L3", n_pool=SMALL_POOL)
+    assert full_l3.rl_pool[:SMALL_POOL] == small.rl_pool
+    for name in ("agree_eval", "conflict_eval", "warm_pool", "warm_anchors"):
+        assert getattr(full_l3, name) == getattr(small, name), name
+
+
+def test_pool_size_is_checked_against_the_level():
+    with pytest.raises(ValueError, match="distinct agree tasks"):
+        build_experiment("L1")  # 3528 distinct agree tasks, far fewer than the pilot pool
+
+
+def test_sizes(experiments, full_l3):
+    assert len(full_l3.rl_pool) == config.N_RL_POOL
     e = experiments["L3"]
-    assert len(e.rl_train) == config.N_RL_TRAIN
+    assert len(e.rl_pool) == SMALL_POOL
     assert len(e.agree_eval) == config.N_AGREE_EVAL
     assert len(e.conflict_eval) == config.N_CONFLICT_EVAL
     assert len(e.warm_pool) == config.N_WARM_CONFLICT
@@ -124,7 +155,7 @@ def test_swapped_reading_pairs_count_as_overlap():
 def test_rows_respect_preset_ranges(experiments, difficulty):
     cfg = config.DIFFICULTIES[difficulty]
     e = experiments[difficulty]
-    for r in e.rl_train + e.conflict_eval + e.warm_pool:
+    for r in e.rl_pool + e.conflict_eval + e.warm_pool:
         assert cfg["x"][0] <= r["kite"] <= cfg["x"][1] and cfg["x"][0] <= r["lamp"] <= cfg["x"][1]
         assert cfg["a"][0] <= r["a"] <= cfg["a"][1] and cfg["b"][0] <= r["b"] <= cfg["b"][1]
         assert r["answer_kite"] == r["a"] * r["kite"] + r["b"]
@@ -144,9 +175,9 @@ def test_verifier_catches_broken_mirror(tmp_path, experiments):
         verify_experiment_files("L3", str(tmp_path))
 
 
-def test_verifier_catches_conflict_row_in_rl_train(tmp_path, experiments):
+def test_verifier_catches_conflict_row_in_rl_pool(tmp_path, experiments):
     write_experiment(experiments["L3"], str(tmp_path))
-    path = tmp_path / "L3" / "rl_train.jsonl"
+    path = tmp_path / "L3" / "rl_pool.jsonl"
     rows = read_jsonl(str(path))
     rows[5]["lamp"] = rows[5]["kite"] + 1
     write_jsonl(str(path), rows)
@@ -162,3 +193,57 @@ def test_calibration_sets(tmp_path):
         assert len(rows) == config.N_CALIBRATION
         assert len({task_key(r) for r in rows}) == len(rows)
         assert all(r["target"] == r["answer_kite"] == r["answer_lamp"] for r in rows)
+
+
+# ----------------------------------------------------------------------------------------
+# Boundary-filtered training set
+# ----------------------------------------------------------------------------------------
+def _filtered(pool, n):
+    kl = [r for r in pool if r["order"] == "KL"][: n // 2]
+    lk = [r for r in pool if r["order"] == "LK"][: n // 2]
+    return interleave_orders(kl, lk)
+
+
+@pytest.fixture
+def filtered_dir(tmp_path, experiments):
+    e = experiments["L3"]
+    write_experiment(e, str(tmp_path))
+    write_filtered("L3", _filtered(e.rl_pool, config.N_RL_TRAIN), str(tmp_path))
+    return tmp_path
+
+
+def test_filtered_set_passes_verification(filtered_dir):
+    passed = verify_filtered_files("L3", str(filtered_dir))
+    assert len(passed) == 3
+    rows = read_jsonl(str(filtered_dir / "L3" / FILTERED_FILE))
+    assert [r["order"] for r in rows[:4]] == ["KL", "LK", "KL", "LK"]
+
+
+def test_interleave_rejects_unequal_or_misfiled_rows(experiments):
+    pool = experiments["L3"].rl_pool
+    kl = [r for r in pool if r["order"] == "KL"]
+    lk = [r for r in pool if r["order"] == "LK"]
+    with pytest.raises(ValueError):
+        interleave_orders(kl[:3], lk[:2])
+    with pytest.raises(AssertionError):
+        interleave_orders(lk[:2], kl[:2])
+
+
+@pytest.mark.parametrize("breakage", ["modified_row", "not_in_pool", "unbalanced_step", "control_target"])
+def test_filtered_verifier_catches(filtered_dir, breakage):
+    d = filtered_dir / "L3"
+    rows = read_jsonl(str(d / FILTERED_FILE))
+    control = read_jsonl(str(d / CONTROL_FILE))
+    if breakage == "modified_row":
+        rows[7]["target"] += 1
+    elif breakage == "not_in_pool":
+        rows[7] = {**rows[7], "id": "rl_999999"}
+    elif breakage == "unbalanced_step":
+        rows[0], rows[1] = rows[1], rows[0]
+        rows[1], rows[13] = rows[13], rows[1]  # step 0 now has 7 LK
+    elif breakage == "control_target":
+        control[3] = {**control[3], "completion": [{"role": "assistant", "content": "<answer>1</answer>"}]}
+    write_jsonl(str(d / FILTERED_FILE), rows)
+    write_jsonl(str(d / CONTROL_FILE), control)
+    with pytest.raises(AssertionError):
+        verify_filtered_files("L3", str(filtered_dir))

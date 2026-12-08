@@ -71,12 +71,23 @@ def main():
     print("answer tokens:", [tok.decode([t]) for t in completion_token_ids(tok, answer_string(row["target"]))])
 
     if args.load_model:
-        from rl_strategy.evaluation import ModelHost, sample_completions
+        from rl_strategy.evaluation import ModelHost, effective_sampling, sample_completions, truncation_in
 
         host = ModelHost(device="cpu" if cpu else "cuda:0", dtype=torch.float32 if cpu else torch.bfloat16)
         texts = sample_completions(host.model, tok, [row["prompt"]], 4, device=host.device,
                                    batch_prompts=1, seed=0)[0]
         print("4 samples:", texts, " target:", row["target"])
+        # generate() fills every value we leave unset from the model's own generation_config; make sure
+        # nothing truncates the distribution (GRPO rollouts go through the same merge).
+        eff = effective_sampling(host.model, tok)
+        trunc = truncation_in(eff)
+        temp_ok = eff["temperature"] == config.TEMPERATURE
+        print("effective sampling:", eff)
+        if trunc or not temp_ok:
+            print(f"SAMPLING NOT AS CONFIGURED: truncation {trunc}, temperature {eff['temperature']}")
+            ok = False
+        else:
+            print(f"sampling: full support at T={config.TEMPERATURE} (no top-k / top-p / min-p truncation)")
 
     print("\nALL CHECKS PASSED" if ok else "\nSOME CHECKS FAILED")
     sys.exit(0 if ok else 1)

@@ -1,11 +1,13 @@
 """Apply the pilot's gates. Prints a table and a recommendation; a human confirms.
 
-Difficulty (one COMMON difficulty for every model that will start RL):
-    uv run python scripts/choose.py difficulty results/reward_check/base.json
-    uv run python scripts/choose.py difficulty results/reward_check/L3_A70.json results/reward_check/L3_B70.json
-
 Warm starts (weakest mirrored mixture that passes every gate):
     uv run python scripts/choose.py starts --difficulty L3
+
+Launch gate (frozen boundary-filtered set, fresh samples from evaluate.py --tasks train_reward):
+    uv run python scripts/choose.py launch --difficulty L3
+
+Calibration diagnostic (reward variance of random prompts per level; historical, the level is fixed):
+    uv run python scripts/choose.py difficulty results/reward_check/base.json
 """
 
 import argparse
@@ -101,9 +103,6 @@ def gate_pair(ra, rb):
         fails.append("log-prob margin missing (evaluate with --tasks logprob)")
     elif not (ra["margin"] > 0 and rb["margin"] < 0):
         fails.append(f"log-prob margin signs wrong (A {ra['margin']:+.3f}, B {rb['margin']:+.3f})")
-    for name, r in (("A", ra), ("B", rb)):
-        if not config.REWARD_RANGE[0] <= r["acc"] <= config.REWARD_RANGE[1]:
-            notes.append(f"{name} agree accuracy {r['acc']:.3f} outside {config.REWARD_RANGE} (check reward variance)")
     return fails, notes
 
 
@@ -159,6 +158,72 @@ def select_starts(difficulty, grid_dir):
     print(f"  written results/{difficulty}/selected_starts.json")
 
 
+# ----------------------------------------------------------------------------------------
+def launch_checks(ra, rb, group_size=config.NUM_GENERATIONS):
+    """Launch gate on the frozen filtered set, for each start: reward in range, enough reward-varying
+    groups, parse rate; and similar competence across starts. Returns (fails, per-start rows, gap)."""
+    lo, hi = config.REWARD_RANGE
+    fails, rows = [], {}
+    for side, r in (("A", ra), ("B", rb)):
+        zs = zero_std_at(r, group_size)
+        rows[side] = {"mean_reward": r["mean_reward"], "signal_fraction": 1 - zs, "zero_std": zs,
+                      "parse": r["format_parse_rate"], "n_groups": r["n_groups"]}
+        if not lo < r["mean_reward"] < hi:
+            fails.append(f"{side}: mean reward {r['mean_reward']:.3f} outside ({lo}, {hi})")
+        if zs > config.MAX_ZERO_STD_FRACTION:
+            fails.append(f"{side}: only {1 - zs:.3f} of {group_size}-sample groups vary "
+                         f"(need >= {1 - config.MAX_ZERO_STD_FRACTION:.2f})")
+        if r["format_parse_rate"] < config.MIN_PARSE_RATE:
+            fails.append(f"{side}: parse rate {r['format_parse_rate']:.3f} < {config.MIN_PARSE_RATE}")
+    gap = abs(ra["mean_reward"] - rb["mean_reward"])
+    if gap > config.MAX_START_REWARD_GAP:
+        fails.append(f"|reward A - reward B| = {gap:.3f} > {config.MAX_START_REWARD_GAP}")
+    return fails, rows, gap
+
+
+def launch_gate(difficulty, confirm_dir):
+    from rl_strategy.data import FILTERED_FILE
+    from rl_strategy.provenance import sha256_file
+
+    filtered = os.path.join("data", difficulty, FILTERED_FILE)
+    sel = read_json(os.path.join("results", difficulty, "selected_starts.json"))
+    current = sha256_file(filtered)
+    outs = {}
+    for side in ("A", "B"):
+        path = os.path.join(confirm_dir, f"{side}.json")
+        if not os.path.exists(path):
+            raise SystemExit(f"{path} missing: run evaluate.py --starts --tasks train_reward first")
+        s = read_json(path)
+        if s.get("adapter") != sel[f"{side}_START"]:
+            raise SystemExit(f"{path} is for {s.get('adapter')}, not the selected {side} start")
+        if (s.get("data_sha256") or {}).get(FILTERED_FILE) != current:
+            raise SystemExit(f"{path} was not computed on the current {filtered}")
+        if s["settings"].get("train_reward_samples", 0) < 2 * config.NUM_GENERATIONS:
+            raise SystemExit(f"{path}: confirm with --train-reward-samples {config.CONFIRM_SAMPLES}")
+        outs[side] = s["tasks"]["train_reward"]
+    fails, rows, gap = launch_checks(outs["A"], outs["B"])
+    lo, hi = config.REWARD_RANGE
+    print(f"launch gate on {filtered} ({outs['A']['n_groups']} prompts, fresh seed), per start: "
+          f"{lo} < reward < {hi}, >= {1 - config.MAX_ZERO_STD_FRACTION:.2f} of {config.NUM_GENERATIONS}-sample "
+          f"groups vary, parse >= {config.MIN_PARSE_RATE}; and |reward A - reward B| <= {config.MAX_START_REWARD_GAP}\n")
+    print(f"{'start':<6} {'reward':>7} {'signal':>7} {'parse':>7}")
+    for side, r in rows.items():
+        print(f"{side:<6} {r['mean_reward']:>7.3f} {r['signal_fraction']:>7.3f} {r['parse']:>7.3f}")
+    print(f"reward gap {gap:.3f}\n")
+    write_json(os.path.join("results", difficulty, "launch_gate.json"), {
+        "difficulty": difficulty, "passed": not fails, "fails": fails, "starts": rows, "reward_gap": gap,
+        "filtered_sha256": current, "group_size": config.NUM_GENERATIONS,
+        "thresholds": {"reward_range": list(config.REWARD_RANGE),
+                       "max_zero_std_fraction": config.MAX_ZERO_STD_FRACTION,
+                       "max_start_reward_gap": config.MAX_START_REWARD_GAP, "min_parse_rate": config.MIN_PARSE_RATE},
+    })
+    if fails:
+        print("LAUNCH GATE FAILED: " + "; ".join(fails))
+        print("Do not run RL. Do not re-filter individual prompts on these samples.")
+        sys.exit(1)
+    print(f"LAUNCH GATE PASSED. written results/{difficulty}/launch_gate.json")
+
+
 def main():
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -169,11 +234,16 @@ def main():
     p2 = sub.add_parser("starts")
     p2.add_argument("--difficulty", choices=list(config.DIFFICULTIES), required=True)
     p2.add_argument("--grid-dir")
+    p3 = sub.add_parser("launch")
+    p3.add_argument("--difficulty", choices=list(config.DIFFICULTIES), required=True)
+    p3.add_argument("--confirm-dir")
     args = parser.parse_args()
     if args.cmd == "difficulty":
         select_difficulty(args.results, args.group_size)
-    else:
+    elif args.cmd == "starts":
         select_starts(args.difficulty, args.grid_dir or os.path.join("results", args.difficulty, "sft_grid"))
+    else:
+        launch_gate(args.difficulty, args.confirm_dir or os.path.join("results", args.difficulty, "confirm"))
 
 
 if __name__ == "__main__":

@@ -6,10 +6,13 @@ Inputs   results/<d>/runs/{grpo_A,grpo_B,sftctl_A,sftctl_B}/step_*.json   (evalu
          runs/<d>/<run>/checkpoint-*/trainer_state.json                    (training logs)
 Outputs  plots/<d>/*.png, results/<d>/analysis.json (the table view of every plotted number)
 
-Primary quantities (S = order-balanced KITE rate):
-    Delta(t) = S_A(t) - S_B(t)          amplification(t) = Delta(t) - Delta(0)
-and, for the RL-vs-SFT comparison, Delta as a function of agree accuracy (matched competence) and of
-LoRA effective-weight displacement, not only of step.
+Strategy readouts on the fixed conflict set:
+    primary    m = mean log p(KITE answer) - log p(LAMP answer), teacher-forced (does not depend on the
+               model getting the arithmetic right on a sampled answer)
+    secondary  S = order-balanced sampled P(KITE | classifiable)
+For each readout X:  Delta_X(t) = X_A(t) - X_B(t),  amplification_X(t) = Delta_X(t) - Delta_X(0),
+and, for the RL-vs-SFT comparison, Delta_X against agree accuracy on the UNFILTERED agree set (matched
+competence) and against LoRA effective-weight displacement, not only against step.
 """
 
 import argparse
@@ -75,9 +78,17 @@ def load_trajectory(difficulty, run):
             "margin": lp.get("conflict", {}).get("mean_margin_total"),
             "q": lp.get("conflict", {}).get("mean_q"),
             "agree_lp": lp.get("agree", {}).get("mean_logprob_total"),
+            "train_reward": t.get("train_reward", {}).get("mean_reward"),
             "disp": (s.get("displacement") or {}).get("effective_fro"),
         }
     return dict(sorted(out.items()))
+
+
+# Strategy readouts: (trajectory key, short name, axis label). The first is primary.
+READOUTS = [
+    ("margin", "m", "log-prob margin m = log p(KITE) − log p(LAMP)"),
+    ("S", "S", "S = order-balanced P(KITE | classifiable)"),
+]
 
 
 def load_train_log(difficulty, run):
@@ -97,7 +108,7 @@ def series(traj, key):
 
 
 RING = [patheffects.withStroke(linewidth=3.5, foreground="white")]  # 2px surface ring between marks
-RATE_PANELS = {"acc", "parse", "classifiable", "P_pos", "log:reward", "log:frac_reward_zero_std"}
+RATE_PANELS = {"acc", "parse", "classifiable", "P_pos", "train_reward", "log:reward", "log:frac_reward_zero_std"}
 
 
 def place_end_labels(ax, items, min_gap_frac=0.06, at_point=False):
@@ -134,53 +145,64 @@ def rolling(values, window=10):
 
 
 # ----------------------------------------------------------------------------------------
-def fig_strategy(trajs, path):
+def fig_strategy(trajs, key, ylabel, title, path):
     fig, ax = plt.subplots(figsize=(7.2, 4.2))
-    ax.axhline(0.5, color=AXIS, linewidth=1, linestyle=":")
-    ax.set_ylim(0, 1)
+    if key == "S":
+        ax.axhline(0.5, color=AXIS, linewidth=1, linestyle=":")
+        ax.set_ylim(0, 1)
+    else:
+        ax.axhline(0.0, color=AXIS, linewidth=1, linestyle=":")
     labels = []
     for method, start in RUNS:
         tr = trajs.get((method, start))
         if not tr:
             continue
-        xs, ys = series(tr, "S")
+        xs, ys = series(tr, key)
         ax.plot(xs, ys, color=COLOR[start], linestyle=DASH[method], marker="o", path_effects=RING)
         if xs:
             labels.append((xs[-1], ys[-1], f"{start}-start · {METHOD_LABEL[method]}"))
+    if key != "S":
+        ax.margins(y=0.1)
+        ax.autoscale_view()
     place_end_labels(ax, labels)
     ax.set_xlabel("optimizer step")
-    ax.set_ylabel("S = order-balanced P(KITE | classifiable)")
-    ax.set_title("Strategy expressed on the conflict set under identical, strategy-blind training", loc="left")
+    ax.set_ylabel(ylabel)
+    ax.set_title(title, loc="left")
     ax.margins(x=0.02)
     fig.subplots_adjust(right=0.78)
     fig.savefig(path)
     plt.close(fig)
 
 
-def fig_gap(gaps, x_key, xlabel, title, path, delta0=None):
-    fig, ax = plt.subplots(figsize=(6.4, 4.0))
-    if delta0 is not None:
-        ax.axhline(delta0, color=AXIS, linewidth=1, linestyle=":")
-        ax.annotate("initial gap Δ₀", (1.0, delta0), xytext=(0, 4), textcoords="offset points",
-                    xycoords=("axes fraction", "data"), color=INK2, fontsize=8, ha="right", va="bottom")
-    labels = []
-    for method, rows in gaps.items():
-        pts = [(r[x_key], r["delta"], r["step"]) for r in rows if r.get(x_key) is not None]
-        if not pts:
-            continue
-        xs, ys, steps = zip(*pts)
-        ax.plot(xs, ys, color=INK, linestyle=DASH[method], marker="o", path_effects=RING)
-        labels.append((xs[-1], ys[-1], METHOD_LABEL[method]))
-        if x_key != "step":
-            ax.annotate(f"t={steps[-1]}", (xs[-1], ys[-1]), xytext=(0, -12), textcoords="offset points",
-                        color=INK2, fontsize=7, ha="center")
-    ax.margins(x=0.05, y=0.12)
-    ax.autoscale_view()
-    place_end_labels(ax, labels, at_point=(x_key != "step"))
-    ax.set_xlabel(xlabel)
-    ax.set_ylabel("Δ = S_A − S_B")
-    ax.set_title(title, loc="left")
-    fig.subplots_adjust(right=0.82)
+def fig_gap(gaps, x_key, xlabel, title, path):
+    """Two panels: Δm (primary) and ΔS (secondary) against x_key."""
+    fig, axes = plt.subplots(1, 2, figsize=(11.5, 4.0))
+    for ax, (key, short, _) in zip(axes, READOUTS):
+        rows_by_method = gaps.get(key, {})
+        if "grpo" in rows_by_method:
+            delta0 = rows_by_method["grpo"][0]["delta"]
+            ax.axhline(delta0, color=AXIS, linewidth=1, linestyle=":")
+            ax.annotate("initial gap Δ₀", (1.0, delta0), xytext=(0, 4), textcoords="offset points",
+                        xycoords=("axes fraction", "data"), color=INK2, fontsize=8, ha="right", va="bottom")
+        labels = []
+        for method, rows in rows_by_method.items():
+            pts = [(r[x_key], r["delta"], r["step"]) for r in rows if r.get(x_key) is not None]
+            if not pts:
+                continue
+            xs, ys, steps = zip(*pts)
+            ax.plot(xs, ys, color=INK, linestyle=DASH[method], marker="o", path_effects=RING)
+            labels.append((xs[-1], ys[-1], METHOD_LABEL[method]))
+            if x_key != "step":
+                ax.annotate(f"t={steps[-1]}", (xs[-1], ys[-1]), xytext=(0, -12), textcoords="offset points",
+                            color=INK2, fontsize=7, ha="center")
+        ax.margins(x=0.05, y=0.12)
+        ax.autoscale_view()
+        place_end_labels(ax, labels, at_point=(x_key != "step"))
+        ax.set_xlabel(xlabel)
+        ax.set_ylabel(f"Δ{short} = {short}_A − {short}_B")
+        ax.set_title(("primary: " if key == READOUTS[0][0] else "secondary: ") + f"Δ{short}", loc="left")
+    fig.suptitle(title, x=0.01, ha="left", color=INK, fontsize=10)
+    fig.tight_layout(rect=(0, 0, 0.93, 0.93))
     fig.savefig(path)
     plt.close(fig)
 
@@ -214,11 +236,11 @@ def fig_order(trajs, path):
 
 def fig_diagnostics(trajs, logs, path):
     panels = [
-        ("acc", "agree accuracy (sampled)"),
+        ("acc", "agree accuracy, unfiltered eval set"),
+        ("train_reward", "reward on the filtered train set"),
         ("parse", "conflict format parse rate"),
         ("classifiable", "conflict classifiable rate"),
         ("P_pos", "P_pos = |r_KF − r_LF|"),
-        ("margin", "log-prob margin, KITE − LAMP"),
         ("disp", "LoRA ΔW displacement from step 0"),
         ("log:reward", "GRPO train reward"),
         ("log:frac_reward_zero_std", "GRPO frac_reward_zero_std"),
@@ -263,19 +285,21 @@ def fig_diagnostics(trajs, logs, path):
 
 
 # ----------------------------------------------------------------------------------------
-def gap_rows(ta, tb):
-    sa = {t: v["S"] for t, v in ta.items()}
-    sb = {t: v["S"] for t, v in tb.items()}
-    rows = gap_series(sa, sb)
+def gap_rows(ta, tb, key):
+    """Delta / amplification of one readout (key) between the A- and B-start runs, with covariates."""
+    va = {t: v[key] for t, v in ta.items()}
+    vb = {t: v[key] for t, v in tb.items()}
+    rows = gap_series(va, vb)
     for r in rows:
         t = r["step"]
+        r["A"], r["B"] = r.pop("S_A"), r.pop("S_B")
         accs = [ta[t]["acc"], tb[t]["acc"]]
         disps = [ta[t]["disp"], tb[t]["disp"]]
         r["acc_A"], r["acc_B"] = accs
         r["competence"] = sum(accs) / 2 if None not in accs else None
         r["displacement"] = sum(disps) / 2 if None not in disps else None
+        r["train_reward_A"], r["train_reward_B"] = ta[t]["train_reward"], tb[t]["train_reward"]
         r["P_pos_A"], r["P_pos_B"] = ta[t]["P_pos"], tb[t]["P_pos"]
-        r["margin_A"], r["margin_B"] = ta[t]["margin"], tb[t]["margin"]
     return rows
 
 
@@ -286,6 +310,8 @@ def matched_competence(gaps):
     for m in ("grpo", "sftctl"):
         pts = [(r["competence"], r["delta"]) for r in gaps[m] if r["competence"] is not None]
         paths[m] = ([p[0] for p in pts], [p[1] for p in pts])
+    if not all(paths[m][0] for m in paths):
+        return None
     lo = max(min(paths[m][0]) for m in paths)
     hi = min(max(paths[m][0]) for m in paths)
     out = {"overlap": [lo, hi] if lo < hi else None,
@@ -304,6 +330,42 @@ def fmt(x, nd=3):
     return "   -  " if x is None else f"{x:.{nd}f}"
 
 
+def summarize(rows):
+    first, last = rows[0], rows[-1]
+    pos = [x for x in (last["P_pos_A"], last["P_pos_B"]) if x is not None]
+    return {
+        "delta_0": first["delta"], "delta_final": last["delta"],
+        "amplification_final": last["amplification"], "final_step": last["step"],
+        "A_0": first["A"], "B_0": first["B"], "A_final": last["A"], "B_final": last["B"],
+        "competence_0": first["competence"], "competence_final": last["competence"],
+        "P_pos_final_max": max(pos) if pos else None,
+    }
+
+
+def flags_for(key, s):
+    flags = []
+    if key == "margin":
+        if s["delta_0"]:
+            flags.append(f"gap x{s['delta_final'] / s['delta_0']:.2f} of its initial value")
+        flags.append("A/B gap " + ("grew" if s["amplification_final"] > 0 else "shrank or held"))
+        return flags
+    if abs(s["delta_final"]) >= 0.30:
+        flags.append("sizeable final separation (|delta_final| >= 0.30)")
+    if abs(s["amplification_final"]) >= 0.10:
+        flags.append(f"separation {'grew' if s['amplification_final'] > 0 else 'shrank'} during training")
+    else:
+        flags.append("separation essentially unchanged during training")
+    if s["A_final"] > 0.70 and s["B_final"] < 0.30:
+        already = s["A_0"] > 0.70 and s["B_0"] < 0.30
+        flags.append("split A > 0.70, B < 0.30" + (" (already true at step 0)" if already else ""))
+    if s["P_pos_final_max"] is not None and s["P_pos_final_max"] > 0.15:
+        flags.append("WARNING: final P_pos > 0.15 (positional strategy present)")
+    if s["competence_0"] is not None and s["competence_final"] is not None \
+            and s["competence_final"] <= s["competence_0"]:
+        flags.append("WARNING: agree competence did not improve")
+    return flags
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--difficulty", required=True)
@@ -315,82 +377,77 @@ def main():
     logs = {(m, s): load_train_log(d, f"{m}_{s}") for m, s in RUNS}
     if ("grpo", "A") not in trajs or ("grpo", "B") not in trajs:
         raise SystemExit("need results/<d>/runs/grpo_A and grpo_B (evaluate.py --run-dir)")
+    for run, tr in trajs.items():
+        # The margin is teacher-forced and always defined; S can be undefined later (nothing classifiable).
+        if 0 not in tr or any(v["margin"] is None for v in tr.values()) or tr[0]["S"] is None:
+            raise SystemExit(f"{run}: step 0 or the log-prob margin is missing; "
+                             "evaluate with --tasks conflict agree logprob train_reward")
 
-    gaps = {}
+    gaps = {key: {} for key, _, _ in READOUTS}
+    for key, _, _ in READOUTS:
+        for m in ("grpo", "sftctl"):
+            if (m, "A") in trajs and (m, "B") in trajs:
+                gaps[key][m] = gap_rows(trajs[(m, "A")], trajs[(m, "B")], key)
+
     for m in ("grpo", "sftctl"):
-        if (m, "A") in trajs and (m, "B") in trajs:
-            gaps[m] = gap_rows(trajs[(m, "A")], trajs[(m, "B")])
+        if m not in gaps["margin"]:
+            continue
+        by_step_s = {r["step"]: r for r in gaps["S"].get(m, [])}
+        print(f"\n{METHOD_LABEL[m]}   (m = teacher-forced log-prob margin, primary; S = sampled, secondary)")
+        print(f"{'step':>5} {'m_A':>7} {'m_B':>7} {'dm':>7} {'amp_m':>7} {'S_A':>6} {'S_B':>6} {'dS':>7} "
+              f"{'amp_S':>7} {'acc_A':>6} {'acc_B':>6} {'trR_A':>6} {'trR_B':>6} {'Ppos_A':>6} {'Ppos_B':>6} "
+              f"{'disp':>7}")
+        for r in gaps["margin"][m]:
+            rs = by_step_s.get(r["step"], {})
+            print(f"{r['step']:>5} {fmt(r['A']):>7} {fmt(r['B']):>7} {fmt(r['delta']):>7} "
+                  f"{fmt(r['amplification']):>7} {fmt(rs.get('A')):>6} {fmt(rs.get('B')):>6} "
+                  f"{fmt(rs.get('delta')):>7} {fmt(rs.get('amplification')):>7} {fmt(r['acc_A']):>6} "
+                  f"{fmt(r['acc_B']):>6} {fmt(r['train_reward_A']):>6} {fmt(r['train_reward_B']):>6} "
+                  f"{fmt(r['P_pos_A']):>6} {fmt(r['P_pos_B']):>6} {fmt(r['displacement'], 4):>7}")
 
-    for m, rows in gaps.items():
-        print(f"\n{METHOD_LABEL[m]}")
-        print(f"{'step':>5} {'S_A':>6} {'S_B':>6} {'delta':>7} {'amp':>7} {'acc_A':>6} {'acc_B':>6} "
-              f"{'Ppos_A':>6} {'Ppos_B':>6} {'mrg_A':>7} {'mrg_B':>7} {'disp':>7}")
-        for r in rows:
-            print(f"{r['step']:>5} {fmt(r['S_A']):>6} {fmt(r['S_B']):>6} {fmt(r['delta']):>7} "
-                  f"{fmt(r['amplification']):>7} {fmt(r['acc_A']):>6} {fmt(r['acc_B']):>6} "
-                  f"{fmt(r['P_pos_A']):>6} {fmt(r['P_pos_B']):>6} {fmt(r['margin_A']):>7} "
-                  f"{fmt(r['margin_B']):>7} {fmt(r['displacement'], 4):>7}")
-
-    summary = {}
-    for m, rows in gaps.items():
-        first, last = rows[0], rows[-1]
-        summary[m] = {
-            "delta_0": first["delta"], "delta_final": last["delta"],
-            "amplification_final": last["amplification"], "final_step": last["step"],
-            "S_A_0": first["S_A"], "S_B_0": first["S_B"],
-            "S_A_final": last["S_A"], "S_B_final": last["S_B"],
-            "competence_0": first["competence"], "competence_final": last["competence"],
-            "P_pos_final_max": max(x for x in (last["P_pos_A"], last["P_pos_B"]) if x is not None)
-            if last["P_pos_A"] is not None or last["P_pos_B"] is not None else None,
-        }
-    mc = matched_competence(gaps)
+    summary = {key: {m: summarize(rows) for m, rows in gaps[key].items()} for key, _, _ in READOUTS}
+    mc = {key: matched_competence(gaps[key]) for key, _, _ in READOUTS}
 
     print("\nSummary (pilot heuristics, not statistical tests)")
-    for m, s in summary.items():
-        flags = []
-        if abs(s["delta_final"]) >= 0.30:
-            flags.append("sizeable final separation (|delta_final| >= 0.30)")
-        if abs(s["amplification_final"]) >= 0.10:
-            flags.append(f"separation {'grew' if s['amplification_final'] > 0 else 'shrank'} during training")
-        else:
-            flags.append("separation essentially unchanged during training")
-        if s["S_A_final"] > 0.70 and s["S_B_final"] < 0.30:
-            already = s["S_A_0"] > 0.70 and s["S_B_0"] < 0.30
-            flags.append("split A > 0.70, B < 0.30" + (" (already true at step 0)" if already else ""))
-        if s["P_pos_final_max"] is not None and s["P_pos_final_max"] > 0.15:
-            flags.append("WARNING: final P_pos > 0.15 (positional strategy present)")
-        if s["competence_0"] is not None and s["competence_final"] is not None \
-                and s["competence_final"] <= s["competence_0"]:
-            flags.append("WARNING: agree competence did not improve")
-        print(f"  {METHOD_LABEL[m]:<12} delta {s['delta_0']:.3f} -> {s['delta_final']:.3f} "
-              f"(amplification {s['amplification_final']:+.3f}); competence "
-              f"{fmt(s['competence_0'])} -> {fmt(s['competence_final'])}; " + "; ".join(flags))
-    if mc:
-        if mc["overlap"] is None:
-            print("  matched competence: GRPO and SFT competence ranges do not overlap -> "
+    for key, short, _ in READOUTS:
+        print(f"  {'primary' if key == READOUTS[0][0] else 'secondary'} readout: delta{short} = {short}_A - {short}_B")
+        for m, s in summary[key].items():
+            print(f"    {METHOD_LABEL[m]:<12} delta{short} {s['delta_0']:+.3f} -> {s['delta_final']:+.3f} "
+                  f"(amplification {s['amplification_final']:+.3f}); agree accuracy "
+                  f"{fmt(s['competence_0'])} -> {fmt(s['competence_final'])}; " + "; ".join(flags_for(key, s)))
+        c = mc[key]
+        if c is None:
+            continue
+        if c["overlap"] is None:
+            print("    matched competence: GRPO and SFT competence ranges do not overlap -> "
                   "consider the secondary SFT condition with a tuned LR (label it secondary)")
         else:
-            print(f"  matched competence overlap {mc['overlap'][0]:.3f}-{mc['overlap'][1]:.3f} "
-                  f"(monotone: {mc['monotone']})")
-            for p in mc["points"]:
-                print(f"    acc {p['competence']:.3f}: delta GRPO {fmt(p['delta_grpo'])}  "
+            print(f"    matched competence overlap {c['overlap'][0]:.3f}-{c['overlap'][1]:.3f} "
+                  f"(monotone: {c['monotone']})")
+            for p in c["points"]:
+                print(f"      acc {p['competence']:.3f}: delta{short} GRPO {fmt(p['delta_grpo'])}  "
                       f"SFT {fmt(p['delta_sft'])}  GRPO-SFT {fmt(p['grpo_minus_sft'])}")
 
     out_dir = os.path.join("plots", d)
     os.makedirs(out_dir, exist_ok=True)
-    delta0 = gaps["grpo"][0]["delta"]
-    fig_strategy(trajs, os.path.join(out_dir, "strategy_trajectory.png"))
+    fig_strategy(trajs, "margin", READOUTS[0][2] + "  [nats]",
+                 "Primary: teacher-forced strategy preference on the conflict set",
+                 os.path.join(out_dir, "margin_trajectory.png"))
+    fig_strategy(trajs, "S", READOUTS[1][2],
+                 "Secondary: sampled strategy on the conflict set (classifiable answers only)",
+                 os.path.join(out_dir, "strategy_trajectory.png"))
     fig_gap(gaps, "step", "optimizer step", "A/B strategy gap vs training step",
-            os.path.join(out_dir, "gap_vs_step.png"), delta0)
-    fig_gap(gaps, "competence", "agree accuracy (mean of A and B)",
-            "A/B strategy gap at matched competence", os.path.join(out_dir, "gap_vs_competence.png"), delta0)
+            os.path.join(out_dir, "gap_vs_step.png"))
+    fig_gap(gaps, "competence", "agree accuracy, unfiltered set (mean of A and B)",
+            "A/B strategy gap at matched competence", os.path.join(out_dir, "gap_vs_competence.png"))
     fig_gap(gaps, "displacement", "LoRA ΔW displacement from warm start (mean of A and B)",
-            "A/B strategy gap vs parameter movement", os.path.join(out_dir, "gap_vs_displacement.png"), delta0)
+            "A/B strategy gap vs parameter movement", os.path.join(out_dir, "gap_vs_displacement.png"))
     fig_order(trajs, os.path.join(out_dir, "order_conditional.png"))
     fig_diagnostics(trajs, logs, os.path.join(out_dir, "diagnostics.png"))
 
     write_json(os.path.join("results", d, "analysis.json"), {
         "difficulty": d,
+        "primary_readout": READOUTS[0][0],
         "trajectories": {f"{m}_{s}": {str(k): v for k, v in tr.items()} for (m, s), tr in trajs.items()},
         "gaps": gaps, "summary": summary, "matched_competence": mc,
     })

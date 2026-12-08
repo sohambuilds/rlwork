@@ -2,7 +2,10 @@
 
     uv run python scripts/make_data.py --calibration          # data/calibration/L1..L5.jsonl
     uv run python scripts/make_data.py --difficulty L3        # data/L3/* (+ verification + hashes)
-    uv run python scripts/make_data.py --difficulty L3 --verify-only
+    uv run python scripts/make_data.py --difficulty L3 --verify-only   # also verifies the filtered set if present
+
+The boundary-filtered training set (rl_train_filtered.jsonl, sft_control.jsonl) is written later by
+scripts/screen.py select.
 
 Generation is deterministic: the same commit produces byte-identical files on Windows and Linux.
 The real Qwen tokenizer check (equal KITE/LAMP target lengths, completion budget) runs by default;
@@ -14,12 +17,14 @@ import os
 
 from rl_strategy import config
 from rl_strategy.data import (
+    FILTERED_FILE,
     build_experiment,
     completion_budget_violations,
     experiment_dir,
     read_jsonl,
     task_key,
     verify_experiment_files,
+    verify_filtered_files,
     verify_tokenization,
     write_calibration,
     write_experiment,
@@ -60,6 +65,8 @@ def experiment(difficulty, root, verify_only, token_check):
     if not verify_only:
         write_experiment(build_experiment(difficulty), root)
     lines = verify_experiment_files(difficulty, root)
+    if os.path.exists(os.path.join(out, FILTERED_FILE)):
+        lines += verify_filtered_files(difficulty, root)
     if token_check:
         lines += verify_tokenization(difficulty, load_tokenizer(), root)
     else:

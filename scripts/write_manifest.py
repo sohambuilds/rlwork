@@ -2,8 +2,9 @@
 
     uv run python scripts/write_manifest.py --difficulty L3
 
-Reads results/<d>/selected_starts.json, refuses a dirty git tree (tracked files), and records
-data hashes, uv.lock hash, package versions, GPU inventory and the frozen config.
+Reads results/<d>/selected_starts.json, the screening selection and the launch gate; refuses a dirty git
+tree (tracked files) or a launch gate that did not pass on the current filtered set; records data hashes,
+uv.lock hash, package versions, GPU inventory and the frozen config.
 """
 
 import argparse
@@ -12,6 +13,7 @@ import subprocess
 import sys
 
 from rl_strategy import config
+from rl_strategy.data import FILTERED_FILE
 from rl_strategy.provenance import (
     config_snapshot,
     git_state,
@@ -42,6 +44,15 @@ def main():
     data_hashes = {
         f: sha256_file(os.path.join(data_dir, f)) for f in sorted(os.listdir(data_dir)) if f.endswith(".jsonl")
     }
+    gate_path = os.path.join("results", args.difficulty, "launch_gate.json")
+    if not os.path.exists(gate_path):
+        print(f"{gate_path} missing: run choose.py launch first.")
+        sys.exit(1)
+    gate = read_json(gate_path)
+    if not gate["passed"] or gate["filtered_sha256"] != data_hashes.get(FILTERED_FILE):
+        print("the launch gate did not pass on the current filtered set; do not run RL.")
+        sys.exit(1)
+    selection = read_json(os.path.join("results", args.difficulty, "screen", "selection.json"))
     try:
         smi = subprocess.run(["nvidia-smi"], capture_output=True, text=True, check=True).stdout
     except (OSError, subprocess.CalledProcessError):
@@ -56,6 +67,8 @@ def main():
         "A_START": sel["A_START"],
         "B_START": sel["B_START"],
         "start_metrics": {"A": sel["A"], "B": sel["B"], "delta_0": sel["delta_0"]},
+        "screening": {k: selection[k] for k in ("rule", "starts", "chunks_used", "stats", "sha256")},
+        "launch_gate": gate,
         "git": git,
         "uv_lock_sha256": sha256_file("uv.lock") if os.path.exists("uv.lock") else None,
         "data_sha256": data_hashes,
@@ -68,7 +81,7 @@ def main():
     print(f"wrote {path}")
     print(f"  commit {git['commit']} dirty={git['dirty']}")
     print(f"  A_START={sel['A_START']}  B_START={sel['B_START']}  mixture={sel['mixture']}")
-    print(f"  rl_train.jsonl sha256 {data_hashes.get('rl_train.jsonl')}")
+    print(f"  {FILTERED_FILE} sha256 {data_hashes.get(FILTERED_FILE)}")
 
 
 if __name__ == "__main__":

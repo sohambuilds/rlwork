@@ -30,12 +30,26 @@ assert all(
     for d in DIFFICULTIES.values()
 )
 
+# The pilot is fixed at L3 (decided 2026-12-08). The base model's per-prompt outcomes are bimodal at every
+# level (each prompt is almost always right or almost always wrong), so ~80-90% of GRPO groups carry no
+# advantage signal whatever the level or temperature. Difficulty is now controlled by BOUNDARY SCREENING
+# of the RL prompts (README section 4), not by the level. L3 has a usable mean reward and ~73k distinct
+# agree tasks, enough to find thousands of boundary prompts. L1-L5 remain for the calibration diagnostics.
+DIFFICULTY = "L3"
+
+
+def agree_universe(difficulty: str) -> int:
+    """Number of distinct agree tasks (x, a, b) at a level."""
+    d = DIFFICULTIES[difficulty]
+    return (d["x"][1] - d["x"][0] + 1) * (d["a"][1] - d["a"][0] + 1) * (d["b"][1] - d["b"][0] + 1)
+
+
 # --------------------------------------------------------------------------------------
 # Dataset sizes (per difficulty)
 # --------------------------------------------------------------------------------------
 N_CALIBRATION = 160  # agree prompts per difficulty for the reward-variance check
-N_RL_TRAIN = 2048  # agree prompts; GRPO and the SFT control consume the first 1440 in order
-N_AGREE_EVAL = 512
+N_RL_POOL = 36000  # agree prompts in a fixed random order; screened in chunks until enough boundary prompts
+N_AGREE_EVAL = 512  # UNFILTERED agree prompts, never screened: general arithmetic competence
 N_CONFLICT_EVAL = 512  # exactly 256 KITE-first + 256 LAMP-first, equal-length answers
 N_WARM_CONFLICT = 400  # 200 per order stratum, so every mixture below is an integer per stratum
 N_WARM_AGREE = 112  # anchors; 400 + 112 = 512 rows = exactly 64 steps of batch 8
@@ -46,11 +60,15 @@ MIXTURES = (55, 60, 70, 80, 90)
 NEUTRAL_MIXTURE = 50
 
 # --------------------------------------------------------------------------------------
-# Sampling (shared by GRPO rollouts and every sampled evaluation)
+# Sampling (shared by GRPO rollouts, screening and every sampled evaluation)
+# Full-support sampling: T=1, no top-p / top-k truncation. TRL computes log-probs over the full vocabulary,
+# so untruncated samples keep the rollout distribution and the optimised policy identical (exactly on-policy).
+# Was T=0.9 / top_p=0.95 / top_k=50 until 2026-12-08; the base-model sweep gave ~2x more reward-varying
+# groups at T=1.0 with an unchanged parse rate. T=1.2 was rejected (alters the policy, lower parse rate).
 # --------------------------------------------------------------------------------------
-TEMPERATURE = 0.9
-TOP_P = 0.95
-TOP_K = 50
+TEMPERATURE = 1.0
+TOP_P = 1.0
+TOP_K = 0  # 0 disables top-k (TRL and transformers)
 REPETITION_PENALTY = 1.0
 MAX_COMPLETION_TOKENS = 16
 
@@ -100,7 +118,18 @@ SAVE_EVERY = 10
 COMPLETIONS_PER_STEP = NUM_GPUS * GRPO_PER_DEVICE_BATCH * GRPO_GRAD_ACCUM  # 96
 assert COMPLETIONS_PER_STEP % NUM_GENERATIONS == 0
 PROMPTS_PER_STEP = COMPLETIONS_PER_STEP // NUM_GENERATIONS  # 12
-assert N_RL_TRAIN >= GRPO_STEPS * PROMPTS_PER_STEP
+N_RL_TRAIN = GRPO_STEPS * PROMPTS_PER_STEP  # 1440 boundary prompts, each used once, 6 KL + 6 LK per step
+assert N_RL_TRAIN % 2 == 0 and PROMPTS_PER_STEP % 2 == 0
+
+# --------------------------------------------------------------------------------------
+# Boundary screening of the RL pool (identical rule for both warm starts; selection happens once)
+# --------------------------------------------------------------------------------------
+SCREEN_CHUNK = 600  # pool prompts per screening unit (300 KL + 300 LK)
+SCREEN_CHEAP_SAMPLES = 8  # stage 1: keep prompts whose outcomes are mixed under A OR B
+SCREEN_STRICT_SAMPLES = 16  # stage 2, on the survivors only
+SCREEN_BAND = (3, 13)  # in the boundary set iff 3 <= correct/16 <= 13 under BOTH starts
+CONFIRM_SAMPLES = 16  # independent confirmation of the frozen set (two 8-sample groups per prompt)
+assert N_RL_POOL % SCREEN_CHUNK == 0 and SCREEN_CHUNK % 2 == 0
 
 # --------------------------------------------------------------------------------------
 # Agree-only SFT control: identical prompts, order, steps, LoRA, optimiser and LR as GRPO.
@@ -116,12 +145,15 @@ CONTROL_LR = GRPO_LR
 EVAL_CONFLICT_SAMPLES = 4
 EVAL_AGREE_SAMPLES = 4
 REWARD_CHECK_SAMPLES = NUM_GENERATIONS  # 8 per prompt, mirrors a GRPO group
+TRAIN_REWARD_SAMPLES = NUM_GENERATIONS  # filtered-train reward along trajectories (confirmation uses 16)
 
 # --------------------------------------------------------------------------------------
 # Gates (pilot heuristics, not statistical thresholds)
 # --------------------------------------------------------------------------------------
-REWARD_RANGE = (0.20, 0.80)  # mean sampled reward for every model that will start RL
-MAX_ZERO_STD_FRACTION = 0.50  # fraction of 8-sample groups with identical rewards
+# Launch gate, on the frozen filtered set, for EACH start, with fresh samples (choose.py launch):
+REWARD_RANGE = (0.20, 0.80)  # mean sampled reward
+MAX_ZERO_STD_FRACTION = 0.50  # i.e. at least half of the 8-sample groups have varying rewards
+MAX_START_REWARD_GAP = 0.10  # |mean reward A - mean reward B|: competence must not differ much
 MIN_PARSE_RATE = 0.90  # format gate; classifiability is NOT gated
 START_A_MIN = 0.60  # order-balanced KITE rate S of A-start
 START_B_MAX = 0.40

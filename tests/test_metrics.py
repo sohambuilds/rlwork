@@ -87,6 +87,15 @@ def test_reward_groups_by_group_size_and_histogram():
     assert s["correct_count_histogram"]["16"] == 1 and s["correct_count_histogram"]["8"] == 2
 
 
+def test_zero_std_uses_every_disjoint_block():
+    # First 8 samples are identical, the second 8 are mixed: one of the two 8-sample groups has no signal.
+    groups = [[1.0] * 8 + [1.0, 0.0] * 4]
+    s = summarize_reward_groups(groups, [[True] * 16])
+    assert s["zero_std_by_group_size"]["8"] == 0.5
+    assert s["zero_std_by_group_size"]["16"] == 0.0
+    assert s["zero_std_by_group_size"]["4"] == 0.5  # blocks: 1111 1111 1010 1010
+
+
 def test_margins():
     items = [
         {"order": "KL", "lp_kite": -1.0, "lp_lamp": -3.0, "ntok_kite": 10, "ntok_lamp": 10},

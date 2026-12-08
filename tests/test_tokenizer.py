@@ -19,7 +19,8 @@ def tok():
 def test_make_data_tokenizer_verification_passes(tok, difficulty, tmp_path):
     """The authoritative check make_data.py runs on the server: equal KITE/LAMP token counts on conflict_eval,
     and every target completion (+ end-of-turn) within MAX_COMPLETION_TOKENS."""
-    write_experiment(build_experiment(difficulty), str(tmp_path))
+    n_pool = config.N_RL_POOL if difficulty == config.DIFFICULTY else 1200  # the real pool only at the pilot level
+    write_experiment(build_experiment(difficulty, n_pool=n_pool), str(tmp_path))
     assert len(verify_tokenization(difficulty, tok, str(tmp_path))) == 2
 
 
@@ -57,7 +58,7 @@ def test_teacher_forced_tokens_match_sft_and_generation_tokens(tok):
 
 
 def test_generation_prompt_has_no_thinking_block(tok):
-    r = build_experiment("L1").rl_train[0]
+    r = build_experiment("L3", n_pool=10).rl_pool[0]
     text = tok.decode(prompt_token_ids(tok, [r["prompt"]])[0])
     assert "<think>" not in text
     assert text.endswith("<|im_start|>assistant\n")

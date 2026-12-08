@@ -26,6 +26,7 @@ from .task import answer_string, parse_answer
 SEED_CONFLICT = config.SEED + 101
 SEED_AGREE = config.SEED + 102
 SEED_REWARD = config.SEED + 103
+SEED_TRAIN_REWARD = config.SEED + 104  # confirmation of the filtered set; screening uses other seeds
 
 
 def load_tokenizer(model_id: str = config.MODEL_ID):
@@ -88,6 +89,34 @@ def sampling_config(model, tokenizer, num_return_sequences: int, overrides: dict
         num_return_sequences=num_return_sequences,
         disable_compile=True,
     )
+
+
+EFFECTIVE_KEYS = ("do_sample", "temperature", "top_p", "top_k", "min_p", "typical_p", "epsilon_cutoff",
+                  "eta_cutoff", "repetition_penalty")
+
+
+def effective_sampling(model, tokenizer) -> dict:
+    """The sampling settings generate() actually uses after merging the model's own generation_config
+    (transformers fills every value we leave as None from it; TRL leaves the same ones None)."""
+    merged, _ = model._prepare_generation_config(sampling_config(model, tokenizer, 1))
+    return {k: getattr(merged, k, None) for k in EFFECTIVE_KEYS}
+
+
+def truncation_in(effective: dict) -> list[str]:
+    """Names of any active truncation of the sampling distribution (empty = full support)."""
+    out = []
+    if effective["top_k"] not in (None, 0):
+        out.append(f"top_k={effective['top_k']}")
+    if effective["top_p"] is not None and effective["top_p"] < 1.0:
+        out.append(f"top_p={effective['top_p']}")
+    if effective["min_p"]:
+        out.append(f"min_p={effective['min_p']}")
+    if effective["typical_p"] is not None and effective["typical_p"] < 1.0:
+        out.append(f"typical_p={effective['typical_p']}")
+    for key in ("epsilon_cutoff", "eta_cutoff"):
+        if effective[key]:
+            out.append(f"{key}={effective[key]}")
+    return out
 
 
 def _pad(seqs: list[list[int]], pad_id: int, side: str) -> tuple[torch.Tensor, torch.Tensor]:
@@ -217,12 +246,12 @@ def task_agree(model, tokenizer, rows, *, n, device, batch_prompts):
     return summarize_agree(records), records
 
 
-def task_reward(model, tokenizer, rows, *, n, device, batch_prompts, label, sampling=None):
+def task_reward(model, tokenizer, rows, *, n, device, batch_prompts, label, sampling=None, seed=SEED_REWARD):
     """Mirror of one GRPO generation: n samples per prompt, binary correctness reward.
 
     `sampling` overrides temperature / top_p / top_k for diagnostic sweeps only."""
     samples = sample_completions(model, tokenizer, [r["prompt"] for r in rows], n, device=device,
-                                 batch_prompts=batch_prompts, seed=SEED_REWARD, sampling=sampling)
+                                 batch_prompts=batch_prompts, seed=seed, sampling=sampling)
     groups, parsed_flags, records = [], [], []
     for row, texts in zip(rows, samples):
         parsed = [parse_answer(t) for t in texts]
