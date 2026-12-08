@@ -140,7 +140,7 @@ class ModelHost:
         self.model_id = model_id
         self.device = device
         self.tokenizer = load_tokenizer(model_id)
-        self.model = AutoModelForCausalLM.from_pretrained(model_id, dtype=dtype).to(device)
+        self.model = AutoModelForCausalLM.from_pretrained(model_id, dtype=dtype, use_kernels=False).to(device)
         self.model.eval()
         self._current = None
         self._counter = 0

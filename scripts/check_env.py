@@ -89,6 +89,25 @@ def main():
         else:
             print(f"sampling: full support at T={config.TEMPERATURE} (no top-k / top-p / min-p truncation)")
 
+        # Hub kernels must stay off on every path. TRL's SFTTrainer loads straight onto the GPU
+        # (device_map), which is where transformers would kernelize; train() can kernelize again.
+        import os
+
+        from transformers import AutoModelForCausalLM
+
+        from rl_strategy.training import sft_warm_config
+
+        init = dict(sft_warm_config("runs/_check", cpu=cpu).model_init_kwargs)
+        sft_model = AutoModelForCausalLM.from_pretrained(config.MODEL_ID, device_map=host.device, **init)
+        sft_model.train()
+        kernels_off = not host.model.use_kernels and not sft_model.use_kernels
+        print(f"hub kernels: USE_HUB_KERNELS={os.environ.get('USE_HUB_KERNELS')}, "
+              f"eval load use_kernels={host.model.use_kernels}, SFT-style GPU load use_kernels={sft_model.use_kernels}")
+        if not kernels_off:
+            print("HUB KERNELS ACTIVE: training would run different layers than evaluation")
+            ok = False
+        del sft_model
+
     print("\nALL CHECKS PASSED" if ok else "\nSOME CHECKS FAILED")
     sys.exit(0 if ok else 1)
 

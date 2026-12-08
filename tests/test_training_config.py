@@ -49,6 +49,17 @@ def test_grpo_settings(cfgs):
     assert g.save_steps == config.SAVE_EVERY and g.save_only_model
 
 
+def test_hub_kernels_are_off_everywhere(cfgs):
+    """transformers 5 kernelizes GPU-loaded models from the Hub by default (failed offline on the server, and
+    would make training layers differ from evaluation)."""
+    import os
+
+    import rl_strategy  # noqa: F401
+
+    assert os.environ["USE_HUB_KERNELS"] == "NO"
+    assert cfgs["warm"].model_init_kwargs["use_kernels"] is False
+
+
 def test_no_activation_checkpointing(cfgs):
     for c in cfgs.values():
         assert not c.activation_checkpointing

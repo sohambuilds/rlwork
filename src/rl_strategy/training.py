@@ -78,7 +78,7 @@ def sft_warm_config(output_dir: str, *, max_steps: int = config.WARM_STEPS, cpu:
         shuffle_dataset=False,
         train_sampling_strategy="sequential",
         save_strategy="no",
-        model_init_kwargs={"dtype": "float32" if cpu else "bfloat16"},
+        model_init_kwargs={"dtype": "float32" if cpu else "bfloat16", "use_kernels": False},
     )
 
 
@@ -145,7 +145,7 @@ def correctness_reward(completions, target, log_extra=None, log_metric=None, **k
 
 def _load_policy(model_id: str, adapter: str | None, cpu: bool):
     dtype = torch.float32 if cpu else torch.bfloat16
-    base = AutoModelForCausalLM.from_pretrained(model_id, dtype=dtype)
+    base = AutoModelForCausalLM.from_pretrained(model_id, dtype=dtype, use_kernels=False)
     if adapter is None:
         return get_peft_model(base, lora_config())  # smoke tests only
     return PeftModel.from_pretrained(base, adapter, is_trainable=True)

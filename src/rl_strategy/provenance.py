@@ -19,6 +19,7 @@ PACKAGES = (
     "datasets",
     "safetensors",
     "numpy",
+    "kernels",
 )
 
 
