@@ -25,8 +25,14 @@ lane() {
       continue
     fi
     echo "[gpu $gpu] training $name"
-    CUDA_VISIBLE_DEVICES=$gpu python scripts/train_sft.py --mode warm --difficulty "$D" --name "$name" \
-      > "runs/$D/sft/$name.log" 2>&1
+    if ! CUDA_VISIBLE_DEVICES=$gpu python scripts/train_sft.py --mode warm --difficulty "$D" --name "$name" \
+        > "runs/$D/sft/$name.log" 2>&1; then
+      # one write per failure, so parallel lanes don't interleave their reports
+      printf '[gpu %s] FAILED %s; last lines of runs/%s/sft/%s.log:\n%s\n' "$gpu" "$name" "$D" "$name" \
+        "$(tail -n 25 "runs/$D/sft/$name.log" | sed 's/^/    /')"
+      return 1
+    fi
+    echo "[gpu $gpu] finished $name"
   done
 }
 
@@ -39,8 +45,16 @@ for i in "${!jobs[@]}"; do
   esac
 done
 
-lane 0 "${lane0[@]}" &
-lane 1 "${lane1[@]}" &
-lane 2 "${lane2[@]}" &
-wait
+pids=()
+lane 0 "${lane0[@]}" & pids+=($!)
+lane 1 "${lane1[@]}" & pids+=($!)
+lane 2 "${lane2[@]}" & pids+=($!)
+status=0
+for pid in "${pids[@]}"; do
+  wait "$pid" || status=1   # a bare `wait` would report success even if every lane failed
+done
+if [[ $status -ne 0 ]]; then
+  echo "grid FAILED (see above); finished adapters are kept and skipped on the next run"
+  exit 1
+fi
 echo "grid done: ${jobs[*]}"

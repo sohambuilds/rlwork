@@ -74,7 +74,12 @@ def parse_model_specs(specs):
 
 
 def adapter_sha256(path):
-    return None if path is None else sha256_file(os.path.join(path, "adapter_model.safetensors"))
+    if path is None:
+        return None
+    weights = os.path.join(path, "adapter_model.safetensors")
+    if not os.path.exists(weights):
+        raise SystemExit(f"adapter not found: {weights} (did its training finish? check its log)")
+    return sha256_file(weights)
 
 
 def is_complete(path, tasks, reward_difficulties, data_hashes, calib_hashes, settings=None, adapter=None):
