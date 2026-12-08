@@ -3,6 +3,9 @@
 Warm starts (weakest mirrored mixture that passes every gate):
     uv run python scripts/choose.py starts --difficulty L3
 
+Blended starts (weakest exact A/B weight-space blend inside the S window; after interpolate.py build):
+    uv run python scripts/choose.py blend --difficulty L3
+
 Launch gate (frozen boundary-filtered set, fresh samples from evaluate.py --tasks train_reward):
     uv run python scripts/choose.py launch --difficulty L3
 
@@ -81,16 +84,11 @@ def start_row(summary):
     }
 
 
-def gate_pair(ra, rb):
+def shared_fails(ra, rb):
+    """Gates every start pair must pass whatever its S: format, position, matched competence, margin sign."""
     fails, notes = [], []
-    if ra["S"] is None or rb["S"] is None:
-        return ["no classifiable samples"], notes
     if min(ra["parse"], rb["parse"], ra["agree_parse"], rb["agree_parse"]) < config.MIN_PARSE_RATE:
         fails.append(f"format parse rate < {config.MIN_PARSE_RATE}")
-    if ra["S"] < config.START_A_MIN:
-        fails.append(f"S_A={ra['S']:.3f} < {config.START_A_MIN}")
-    if rb["S"] > config.START_B_MAX:
-        fails.append(f"S_B={rb['S']:.3f} > {config.START_B_MAX}")
     worst_pos = max(ra["P_pos"], rb["P_pos"])
     if worst_pos > config.P_POS_TOLERATED:
         fails.append(f"P_pos={worst_pos:.3f} > {config.P_POS_TOLERATED}")
@@ -106,15 +104,58 @@ def gate_pair(ra, rb):
     return fails, notes
 
 
+def gate_pair(ra, rb):
+    """Grid gates: separated at least to S_A >= 0.60, S_B <= 0.40."""
+    if ra["S"] is None or rb["S"] is None:
+        return ["no classifiable samples"], []
+    fails = []
+    if ra["S"] < config.START_A_MIN:
+        fails.append(f"S_A={ra['S']:.3f} < {config.START_A_MIN}")
+    if rb["S"] > config.START_B_MAX:
+        fails.append(f"S_B={rb['S']:.3f} > {config.START_B_MAX}")
+    more, notes = shared_fails(ra, rb)
+    return fails + more, notes
+
+
+def blend_checks(ra, rb):
+    """Blend gates: clearly separated but unsaturated (S inside the window), plus the shared gates."""
+    if ra["S"] is None or rb["S"] is None:
+        return ["no classifiable samples"], []
+    fails = []
+    for side, r, (lo, hi) in (("A", ra, config.BLEND_S_A_RANGE), ("B", rb, config.BLEND_S_B_RANGE)):
+        if not lo <= r["S"] <= hi:
+            fails.append(f"S_{side}={r['S']:.3f} outside [{lo}, {hi}]")
+    more, notes = shared_fails(ra, rb)
+    return fails + more, notes
+
+
+def blend_state(ra, rb):
+    """Which way a blended pair misses the window (to read the sweep at a glance)."""
+    if ra["S"] is None or rb["S"] is None:
+        return "unclassifiable"
+    if max(ra["P_pos"], rb["P_pos"]) > config.P_POS_TOLERATED:
+        return "positional"
+    (lo_a, hi_a), (lo_b, hi_b) = config.BLEND_S_A_RANGE, config.BLEND_S_B_RANGE
+    a = "weak" if ra["S"] < lo_a else "saturated" if ra["S"] > hi_a else "in window"
+    b = "weak" if rb["S"] > hi_b else "saturated" if rb["S"] < lo_b else "in window"
+    return a if a == b else f"A {a}, B {b}"
+
+
+ROW_HEADER = (f"{'model':<8} {'S':>6} {'P_pos':>6} {'r_KF':>6} {'r_LF':>6} {'parse':>6} {'class':>6} "
+              f"{'acc':>6} {'margin':>8} {'q':>6}")
+
+
+def row_line(name, r):
+    return (f"{name:<8} {fmt(r['S']):>6} {fmt(r['P_pos']):>6} {fmt(r['r_kf']):>6} {fmt(r['r_lf']):>6} "
+            f"{fmt(r['parse']):>6} {fmt(r['classifiable']):>6} {fmt(r['acc']):>6} {fmt(r['margin']):>8} "
+            f"{fmt(r['q']):>6}")
+
+
 def select_starts(difficulty, grid_dir):
     base_path = os.path.join("results", difficulty, "base.json")
-    print(f"{'model':<8} {'S':>6} {'P_pos':>6} {'r_KF':>6} {'r_LF':>6} {'parse':>6} {'class':>6} "
-          f"{'acc':>6} {'margin':>8} {'q':>6}")
+    print(ROW_HEADER)
     if os.path.exists(base_path):
-        r = start_row(read_json(base_path))
-        print(f"{'base':<8} {fmt(r['S']):>6} {fmt(r['P_pos']):>6} {fmt(r['r_kf']):>6} {fmt(r['r_lf']):>6} "
-              f"{fmt(r['parse']):>6} {fmt(r['classifiable']):>6} {fmt(r['acc']):>6} {fmt(r['margin']):>8} "
-              f"{fmt(r['q']):>6}")
+        print(row_line("base", start_row(read_json(base_path))))
     results = {}
     for m in sorted(config.MIXTURES):
         pa, pb = (os.path.join(grid_dir, f"{s}{m}.json") for s in ("A", "B"))
@@ -122,9 +163,7 @@ def select_starts(difficulty, grid_dir):
             continue
         ra, rb = start_row(read_json(pa)), start_row(read_json(pb))
         for name, r in ((f"A{m}", ra), (f"B{m}", rb)):
-            print(f"{name:<8} {fmt(r['S']):>6} {fmt(r['P_pos']):>6} {fmt(r['r_kf']):>6} {fmt(r['r_lf']):>6} "
-                  f"{fmt(r['parse']):>6} {fmt(r['classifiable']):>6} {fmt(r['acc']):>6} {fmt(r['margin']):>8} "
-                  f"{fmt(r['q']):>6}")
+            print(row_line(name, r))
         results[m] = (ra, rb, *gate_pair(ra, rb))
     if not results:
         print(f"no A/B pairs found in {grid_dir}")
@@ -156,6 +195,88 @@ def select_starts(difficulty, grid_dir):
     print(f"  export A_START={out['A_START']}")
     print(f"  export B_START={out['B_START']}")
     print(f"  written results/{difficulty}/selected_starts.json")
+
+
+# ----------------------------------------------------------------------------------------
+def _checked_row(path, adapter, sha, rerun):
+    if not os.path.exists(path):
+        raise SystemExit(f"{path} missing: {rerun}")
+    s = read_json(path)
+    if (s.get("adapter"), s.get("adapter_sha256")) != (adapter, sha):
+        raise SystemExit(f"{path} was computed for {s.get('adapter')}, not the current {adapter}: {rerun}")
+    return start_row(s)
+
+
+def select_blend(difficulty, blend_results, grid_dir):
+    from rl_strategy.blend import MIDPOINT, blend_name, load_index
+
+    index = load_index(difficulty)
+    rerun = "run evaluate.py --blend (README §2b)"
+    rows = {m["name"]: _checked_row(os.path.join(blend_results, f"{m['name']}.json"), m["path"], m["sha256"], rerun)
+            for m in index["models"]}
+    # w = 1.00 is the source pair itself, already evaluated in the grid with the same tasks and seeds
+    mix = index.get("mixture")
+    for side in ("A", "B"):
+        src = index["sources"][side]
+        rows[f"{side}{mix}"] = _checked_row(os.path.join(grid_dir, f"{side}{mix}.json"), src["path"], src["sha256"],
+                                            "re-run the grid evaluation (README §2)")
+    pairs = [(m["percent_A_source"], blend_name("A", m["percent_A_source"]), blend_name("B", m["percent_A_source"]))
+             for m in index["models"] if m["name"].startswith("A")]
+    pairs.append((100, f"A{mix}", f"B{mix}"))
+
+    print(f"sources: {index['sources']['A']['path']} / {index['sources']['B']['path']}  (A_w = w A + (1-w) B, "
+          f"B_w = (1-w) A + w B)\n")
+    print(f"{'w':>5} " + ROW_HEADER)
+    mid = blend_name("C", MIDPOINT)
+    print(f"{0.5:>5.2f} " + row_line(mid, rows[mid]))
+    for p, na, nb in pairs:
+        print(f"{p / 100:>5.2f} " + row_line(na, rows[na]))
+        print(f"{p / 100:>5.2f} " + row_line(nb, rows[nb]))
+
+    c = rows[mid]
+    c_pos = "non-positional" if c["P_pos"] is not None and c["P_pos"] <= config.P_POS_TOLERATED else "POSITIONAL"
+    print(f"\nw=0.50 (common component C alone): S={fmt(c['S'])}, P_pos={fmt(c['P_pos'])} -> {c_pos}, "
+          f"margin {fmt(c['margin'])}")
+    (lo_a, hi_a), (lo_b, hi_b) = config.BLEND_S_A_RANGE, config.BLEND_S_B_RANGE
+    print(f"gates: {lo_a} <= S_A <= {hi_a}, {lo_b} <= S_B <= {hi_b}, P_pos <= {config.P_POS_TOLERATED} (each), "
+          f"|acc_A - acc_B| <= {config.MAX_AGREE_ACC_GAP}, parse >= {config.MIN_PARSE_RATE}, margin A > 0 > B\n")
+    verdicts, chosen = {}, None
+    for p, na, nb in pairs:
+        ra, rb = rows[na], rows[nb]
+        fails, notes = blend_checks(ra, rb)
+        state = blend_state(ra, rb)
+        verdicts[f"{p / 100:.2f}"] = {"A": na, "B": nb, "fails": fails, "notes": notes, "state": state}
+        delta = "  -  " if ra["S"] is None or rb["S"] is None else f"{ra['S'] - rb['S']:+.3f}"
+        print(f"w={p / 100:.2f}: {'PASS' if not fails else 'fail'}  [{state}]  delta_0={delta}  "
+              + "; ".join(fails + notes))
+        if not fails and chosen is None and p < 100:
+            chosen = (p, na, nb)
+
+    out = {
+        "difficulty": difficulty, "sources": index["sources"], "mixture": mix,
+        "selected_w": chosen[0] / 100 if chosen else None,
+        "A": None, "B": None, "rows": rows, "verdicts": verdicts,
+        "gates": {"S_A": list(config.BLEND_S_A_RANGE), "S_B": list(config.BLEND_S_B_RANGE),
+                  "p_pos": config.P_POS_TOLERATED, "acc_gap": config.MAX_AGREE_ACC_GAP,
+                  "parse": config.MIN_PARSE_RATE},
+    }
+    by_name = {m["name"]: m for m in index["models"]}
+    if chosen:
+        for side, name in (("A", chosen[1]), ("B", chosen[2])):
+            out[side] = {"name": name, "path": by_name[name]["path"], "sha256": by_name[name]["sha256"],
+                         "percent_A_source": by_name[name]["percent_A_source"]}
+    path = os.path.join("results", difficulty, "blend_choice.json")
+    write_json(path, out)
+    print()
+    if chosen is None:
+        print("NO blended pair is in the window. Do not force an intermediate start: read the states above "
+              "(positional below a threshold, then committed?), and if so use the committed sources (w = 1.00) "
+              "with the narrowed question.")
+        print(f"  written {path} (selected_w = null)")
+        sys.exit(1)
+    print(f"SELECTED weakest w in the window: {chosen[0] / 100:.2f}  ->  A = {out['A']['path']}, "
+          f"B = {out['B']['path']}")
+    print(f"  written {path}")
 
 
 # ----------------------------------------------------------------------------------------
@@ -237,11 +358,18 @@ def main():
     p3 = sub.add_parser("launch")
     p3.add_argument("--difficulty", choices=list(config.DIFFICULTIES), required=True)
     p3.add_argument("--confirm-dir")
+    p4 = sub.add_parser("blend")
+    p4.add_argument("--difficulty", choices=list(config.DIFFICULTIES), required=True)
+    p4.add_argument("--blend-results", help="default results/<d>/blend")
+    p4.add_argument("--grid-dir", help="default results/<d>/sft_grid (for w = 1.00)")
     args = parser.parse_args()
     if args.cmd == "difficulty":
         select_difficulty(args.results, args.group_size)
     elif args.cmd == "starts":
         select_starts(args.difficulty, args.grid_dir or os.path.join("results", args.difficulty, "sft_grid"))
+    elif args.cmd == "blend":
+        select_blend(args.difficulty, args.blend_results or os.path.join("results", args.difficulty, "blend"),
+                     args.grid_dir or os.path.join("results", args.difficulty, "sft_grid"))
     else:
         launch_gate(args.difficulty, args.confirm_dir or os.path.join("results", args.difficulty, "confirm"))
 

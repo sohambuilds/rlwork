@@ -93,9 +93,18 @@ def test_pipeline_runs_end_to_end_on_cpu(tmp_path, monkeypatch):
     assert moved["effective_fro"] > 1e-6 and moved["n_modules"] > 0
     assert displacement(warm, warm)["effective_fro"] == 0.0
 
+    # Exact blends of the two warm starts load and swap like any adapter (rank 2r); w = 1 reproduces A.
+    from rl_strategy.blend import blend
+
+    blend70 = os.path.join("runs", "blend", "Aw70")
+    blend100 = os.path.join("runs", "blend", "A100")
+    blend(warm, warm_b, 70, blend70)
+    blend(warm, warm_b, 100, blend100)
+
     conflict, agree, train = exp.conflict_eval[:6], exp.agree_eval[:6], kl[:2] + lk[:2]
     summaries = {}
-    for name, path in (("base", None), ("warm", warm), ("grpo", grpo), ("base_again", None), ("ctl", ctl)):
+    for name, path in (("base", None), ("warm", warm), ("grpo", grpo), ("base_again", None), ("ctl", ctl),
+                       ("blend70", blend70), ("blend100", blend100)):
         with host.activate(path) as model:
             c, crec = task_conflict(model, tok, conflict, n=2, device="cpu", batch_prompts=4)
             a, _ = task_agree(model, tok, agree, n=2, device="cpu", batch_prompts=4)
@@ -112,3 +121,4 @@ def test_pipeline_runs_end_to_end_on_cpu(tmp_path, monkeypatch):
 
     # Disabling adapters must give back exactly the base model.
     assert summaries["base"] == pytest.approx(summaries["base_again"], abs=1e-5)
+    assert summaries["blend100"] == pytest.approx(summaries["warm"], abs=1e-4)

@@ -12,6 +12,7 @@ Tasks
 Models
     --models base A70=runs/L3/sft/A70/final B70=runs/L3/sft/B70/final
     --starts                          -> A and B from results/<d>/selected_starts.json
+    --blend                           -> every blend in runs/<d>/blend/index.json (interpolate.py build)
     --run-dir runs/L3/grpo_A          -> step_0 (the run's start adapter) + every checkpoint-N,
                                          with LoRA displacement from step_0
 
@@ -116,6 +117,12 @@ def selected_starts(difficulty):
     return [("A", sel["A_START"]), ("B", sel["B_START"])]
 
 
+def blend_models(difficulty):
+    from rl_strategy.blend import load_index
+
+    return [(m["name"], m["path"]) for m in load_index(difficulty)["models"]]
+
+
 def expand_run_dir(run_dir):
     meta = read_json(os.path.join(run_dir, "run_meta.json"))
     start = meta.get("start_adapter")
@@ -135,6 +142,7 @@ def main():
     parser.add_argument("--difficulty", choices=list(config.DIFFICULTIES))
     parser.add_argument("--models", nargs="*", default=[])
     parser.add_argument("--starts", action="store_true", help="add A and B from results/<d>/selected_starts.json")
+    parser.add_argument("--blend", action="store_true", help="add every blend in runs/<d>/blend/index.json")
     parser.add_argument("--run-dir")
     parser.add_argument("--tasks", nargs="+", choices=TASKS, required=True)
     parser.add_argument("--reward-difficulties", nargs="+", default=list(config.DIFFICULTIES),
@@ -158,8 +166,8 @@ def main():
     args = parser.parse_args()
 
     needs_difficulty = set(TASK_FILES) & set(args.tasks)
-    if (needs_difficulty or args.starts) and not args.difficulty:
-        parser.error(f"--difficulty is required for --starts and for tasks {sorted(TASK_FILES)}")
+    if (needs_difficulty or args.starts or args.blend) and not args.difficulty:
+        parser.error(f"--difficulty is required for --starts, --blend and for tasks {sorted(TASK_FILES)}")
     overrides = {k: v for k, v in (("temperature", args.temperature), ("top_p", args.top_p),
                                    ("top_k", args.top_k)) if v is not None}
     if overrides and set(args.tasks) != {"reward"}:
@@ -178,6 +186,8 @@ def main():
     models = parse_model_specs(args.models)
     if args.starts:
         models += selected_starts(args.difficulty)
+    if args.blend:
+        models += blend_models(args.difficulty)
     if args.run_dir:
         run_models, start_adapter, run_meta = expand_run_dir(args.run_dir)
         models += run_models
@@ -185,7 +195,7 @@ def main():
             args.out_dir = os.path.join("results", args.difficulty or "misc", "runs",
                                         os.path.basename(os.path.normpath(args.run_dir)))
     if not models:
-        parser.error("nothing to evaluate: give --models and/or --run-dir")
+        parser.error("nothing to evaluate: give --models, --starts, --blend and/or --run-dir")
     if args.out_dir is None:
         parser.error("--out-dir is required with --models")
 

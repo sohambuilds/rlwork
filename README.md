@@ -51,9 +51,9 @@ optimised policy identical. `check_env.py --load-model` verifies that nothing fr
 ## Layout
 
 ```
-src/rl_strategy/   config (frozen constants + gates) · task · data · screening · metrics · adapters
+src/rl_strategy/   config (frozen constants + gates) · task · data · screening · metrics · adapters · blend
                    evaluation (one resident base model, swapped LoRA adapters) · training · provenance
-scripts/           check_env · make_data · evaluate · choose · screen · train_sft · train_grpo
+scripts/           check_env · make_data · evaluate · choose · interpolate · screen · train_sft · train_grpo
                    write_manifest · analyze · inspect_samples · sft_grid.sh
 tests/             CPU tests; `-m network` needs the HF Hub; `-m slow` is the tiny-model end-to-end run
 data/ runs/ results/ plots/   generated (git-ignored); results/L3/manifest.json records hashes + commit
@@ -128,6 +128,69 @@ mirrored construction and the 64-step budget fixed.
 MIXES="90" uv run bash scripts/sft_grid.sh L3
 CUDA_VISIBLE_DEVICES=0 uv run python scripts/evaluate.py --difficulty L3 --models A90=runs/L3/sft/A90/final B90=runs/L3/sft/B90/final --tasks conflict agree logprob --agree-samples 8 --out-dir results/L3/sft_grid
 ```
+
+**Result on the server (2026-12-08).** 70/30 is the weakest passing mixture, but it is fully committed:
+S = 0.990 / 0.006, margin +4.79 / −5.01, P_pos 0.007. Changing the mixture does not move S gradually; it
+jumps. At 55/45 both sides still pick whichever reading is listed first. At 60/40, B is fully committed
+(S 0.011) while A is half positional (r_KF 0.977, r_LF 0.461). At 70/30 both are committed. Mixed-label
+SFT learns the majority rule outright instead of a 70/30 policy, so no mirrored mixture gives
+intermediate, non-positional starts. Section 2b looks for them along the A–B difference instead.
+
+## 2b. Exact A/B weight-space blends → choose blended starts
+
+With Δ = s·B·A, the LoRA update of each module:
+
+    Δ_C = (Δ_A + Δ_B)/2    Δ_S = (Δ_A − Δ_B)/2
+    A_w = w·Δ_A + (1−w)·Δ_B = Δ_C + (2w−1)·Δ_S
+    B_w = (1−w)·Δ_A + w·Δ_B = Δ_C − (2w−1)·Δ_S        (exact mirror)
+
+The part common to both starts stays at full strength; only their difference is scaled. That does
+not mean Δ_C *is* "format + arithmetic + no position" and Δ_S *is* "strategy". The network is not
+linear in its weights; the sweep measures what actually happens. The blend is **exact**: the factors
+are concatenated (B = [w·B_A, (1−w)·B_B], A = [A_A; A_B], rank 32, same scale), not interpolated,
+because interpolating the factors adds cross terms. `interpolate.py` checks every blend against the
+weighted sum read back from disk.
+
+```bash
+uv run python scripts/interpolate.py build --difficulty L3   # Cw50 + Aw/Bw 55..90, prints PASS; CPU, ~1 min
+```
+
+```bash
+mkdir -p results/L3/blend
+CUDA_VISIBLE_DEVICES=0 uv run python scripts/evaluate.py --difficulty L3 --blend --tasks conflict agree logprob --agree-samples 8 --out-dir results/L3/blend --shard 0 --num-shards 3 > results/L3/blend/eval_0.log 2>&1 &
+CUDA_VISIBLE_DEVICES=1 uv run python scripts/evaluate.py --difficulty L3 --blend --tasks conflict agree logprob --agree-samples 8 --out-dir results/L3/blend --shard 1 --num-shards 3 > results/L3/blend/eval_1.log 2>&1 &
+CUDA_VISIBLE_DEVICES=2 uv run python scripts/evaluate.py --difficulty L3 --blend --tasks conflict agree logprob --agree-samples 8 --out-dir results/L3/blend --shard 2 --num-shards 3 > results/L3/blend/eval_2.log 2>&1 &
+wait
+```
+
+```bash
+uv run python scripts/choose.py blend --difficulty L3       # writes results/L3/blend_choice.json
+```
+
+The table covers w = 0.50 (C alone), 0.55 … 0.90 and 1.00, which is the source pair from §2 and its grid
+results. `choose.py blend` picks the **weakest** w that passes:
+
+| blend gate | threshold |
+|---|---|
+| S (order-balanced KITE rate) | 0.65 ≤ S_A ≤ 0.80 and 0.20 ≤ S_B ≤ 0.35 |
+| P_pos | ≤ 0.15 for each start |
+| \|agree acc A − agree acc B\|, parse rate, margin sign | as in §2 |
+
+Reading the sweep. Each w is tagged *positional*, *weak*, *in window* or *saturated*:
+
+* **A pair in the window.** Freeze it; this restores the original amplification question.
+* **Positional up to some w, then saturated.** There is no stable intermediate policy. Do not force
+  one. Use the committed sources (w = 1.00) and narrow the question: does reward-equivalent RL
+  preserve or entrench an already selected latent strategy, versus erode it, relative to matched SFT?
+* **Intermediate S but P_pos > 0.15.** Reject it. A marginal 70/30 that mixes "which source" with
+  "which position" is not a 70/30 strategy.
+* **w = 0.50.** If C alone has low P_pos, the shared update by itself carries the non-positional
+  behaviour, and the strategy sits in the difference.
+
+**Next, not yet implemented:** the chosen pair, or the w = 1.00 fallback, is merged into the base
+weights, and GRPO and the SFT controls each attach a fresh, identically initialised LoRA. A and B then
+differ only in their starting policy, not in their trainable factors. **Do not run §3 until then.**
+Screening depends on the final start models.
 
 ## 3. Boundary screening under both starts
 
@@ -299,6 +362,7 @@ uv run pytest -q -m network                   # real Qwen tokenizer + tiny-model
 | "coverage" ≥ 0.8 gate | separate `format_parse_rate` (gated) from `strategy_classifiable_rate` | coverage ≈ arithmetic accuracy |
 | marginal KITE rate | order-conditional r_KF, r_LF → S and P_pos | "use first/second reading" also gets full reward |
 | early-stopped 100%-label SFT, anchors front-loaded | fixed 64-step mirrored mixtures (55/60/70/80[/90]), per-order balanced, nested, anchors interleaved | equal training for A and B; mirror-image supervision |
+| ~70/30 starts from SFT checkpoints | if the weakest passing mixture is committed (it is: 0.99 / 0.006), exact weight-space blends A_w = w·Δ_A + (1−w)·Δ_B and the mirror B_w, weakest w with 0.65 ≤ S_A ≤ 0.80, 0.20 ≤ S_B ≤ 0.35, P_pos ≤ 0.15 | mixed-label SFT learns the majority rule outright; the blend keeps the mirror exact and the shared update at full strength |
 | `shuffle_dataset=False` assumed sequential | SFT also sets `train_sampling_strategy="sequential"` | transformers 5.26 Trainer samples randomly by default; TRL's flag only pre-shuffles |
 | 3 prompt groups / step | 12 (8/device × 3 GPUs × 4 accum) | less noise; smoke-tested for memory first |
 | SFT control "if the effect appears" | built from the start, from both starts, on the same filtered prompts/order/steps/LR | decides whether the effect is RL-specific |

@@ -97,6 +97,68 @@ def test_launch_gate_rules():
     assert any("parse" in f for f in ch.launch_checks(r(0.5, 0.3, parse=0.8), r(0.5, 0.3))[0])
 
 
+def _row(S, p_pos=0.02, acc=0.42, parse=0.99, margin=None):
+    return {"S": S, "P_pos": p_pos, "r_kf": S, "r_lf": S, "parse": parse, "classifiable": 0.3, "acc": acc,
+            "agree_parse": parse, "margin": (S - 0.5) * 8 if margin is None else margin, "q": S}
+
+
+def test_blend_gates():
+    ch = _load_script("choose")
+    assert ch.blend_checks(_row(0.74), _row(0.27))[0] == []
+    fails = ch.blend_checks(_row(0.99), _row(0.006))[0]
+    assert any("S_A" in f for f in fails) and any("S_B" in f for f in fails)
+    assert ch.blend_state(_row(0.99), _row(0.006)) == "saturated"
+    assert ch.blend_state(_row(0.71, p_pos=0.45), _row(0.29)) == "positional"
+    assert any("P_pos" in f for f in ch.blend_checks(_row(0.71, p_pos=0.45), _row(0.29))[0])
+    assert ch.blend_state(_row(0.55), _row(0.27)) == "A weak, B in window"
+    assert any("acc" in f for f in ch.blend_checks(_row(0.74, acc=0.50), _row(0.27, acc=0.40))[0])
+    # the grid gates are unchanged: floors only
+    assert ch.gate_pair(_row(0.99), _row(0.006))[0] == []
+
+
+def test_select_blend_picks_the_weakest_w_in_the_window(tmp_path, monkeypatch):
+    import json
+
+    from rl_strategy.provenance import write_json
+
+    ch = _load_script("choose")
+    monkeypatch.chdir(tmp_path)
+    states = {50: 0.50, 55: 0.52, 60: 0.60, 65: 0.70, 70: 0.78, 75: 0.95}  # S of A_w; B_w mirrors it
+    models = [{"name": "Cw50", "path": "runs/L3/blend/Cw50", "sha256": "c", "percent_A_source": 50, "w": 0.5}]
+    for p in (55, 60, 65, 70, 75):
+        for side, pa in (("A", p), ("B", 100 - p)):
+            models.append({"name": f"{side}w{p}", "path": f"runs/L3/blend/{side}w{p}", "sha256": f"{side}{p}",
+                           "percent_A_source": pa, "w": p / 100})
+    write_json("runs/L3/blend/index.json", {
+        "mixture": 70, "models": models,
+        "sources": {"A": {"path": "runs/L3/sft/A70/final", "sha256": "sa"},
+                    "B": {"path": "runs/L3/sft/B70/final", "sha256": "sb"}}})
+
+    def summary(adapter, sha, S):
+        return {"adapter": adapter, "adapter_sha256": sha, "tasks": {
+            "conflict": {"S": S, "P_pos": 0.03, "r_kite_first": S, "r_lamp_first": S, "format_parse_rate": 0.99,
+                         "strategy_classifiable_rate": 0.3},
+            "agree": {"accuracy": 0.42, "format_parse_rate": 0.99},
+            "logprob": {"conflict": {"mean_margin_total": (S - 0.5) * 8, "mean_q": S}}}}
+
+    for m in models:
+        p = m["percent_A_source"]
+        S = states[p] if p >= 50 else 1 - states[100 - p]
+        write_json(f"results/L3/blend/{m['name']}.json", summary(m["path"], m["sha256"], S))
+    write_json("results/L3/sft_grid/A70.json", summary("runs/L3/sft/A70/final", "sa", 0.99))
+    write_json("results/L3/sft_grid/B70.json", summary("runs/L3/sft/B70/final", "sb", 0.01))
+
+    ch.select_blend("L3", "results/L3/blend", "results/L3/sft_grid")
+    out = json.load(open("results/L3/blend_choice.json"))
+    assert out["selected_w"] == 0.65 and out["A"]["name"] == "Aw65" and out["B"]["name"] == "Bw65"
+    assert out["verdicts"]["1.00"]["state"] == "saturated"
+
+    # a result computed for another adapter (e.g. before a rebuild) is refused, not silently used
+    write_json("results/L3/blend/Aw60.json", summary("runs/L3/blend/Aw60", "stale", 0.6))
+    with pytest.raises(SystemExit, match="evaluate.py --blend"):
+        ch.select_blend("L3", "results/L3/blend", "results/L3/sft_grid")
+
+
 def test_sampling_overrides_only_touch_what_is_given():
     from rl_strategy import config
     from rl_strategy.evaluation import sampling_params

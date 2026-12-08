@@ -160,3 +160,10 @@ START_B_MAX = 0.40
 P_POS_PREFERRED = 0.10  # |P(KITE|KITE first) - P(KITE|LAMP first)|
 P_POS_TOLERATED = 0.15
 MAX_AGREE_ACC_GAP = 0.05  # |acc(A-start) - acc(B-start)|
+
+# Exact weight-space blends of the selected mirrored pair (scripts/interpolate.py, choose.py blend).
+# Mixed-label SFT learns the majority rule outright (70/30 data -> S = 0.99 / 0.006), so intermediate
+# starts are sought along the A-B delta: A_w = w A + (1-w) B, B_w = (1-w) A + w B. w = 0.50 is always built.
+BLEND_PERCENTS = (55, 60, 65, 70, 75, 80, 85, 90)
+BLEND_S_A_RANGE = (0.65, 0.80)  # clearly separated, unsaturated (plus P_pos, acc-gap, parse, margin gates)
+BLEND_S_B_RANGE = (0.20, 0.35)
