@@ -1,4 +1,4 @@
-"""Evaluate the base model and/or LoRA adapters with ONE resident base model. Run from the repo root.
+"""Evaluate base models (the hub model or merged starts) and LoRA adapters on them. Run from the repo root.
 
 Tasks
     conflict      sampled conflict behaviour (parse / classifiable / order-conditional KITE rates)
@@ -11,17 +11,21 @@ Tasks
 
 Models
     --models base A70=runs/L3/sft/A70/final B70=runs/L3/sft/B70/final
-    --starts                          -> A and B from results/<d>/selected_starts.json
+                                      (an adapter runs on the base in its adapter_config; a merged start dir
+                                       such as runs/L3/starts/A is a full model)
+    --starts                          -> the merged starts A and B from results/<d>/rl_starts.json
     --blend                           -> every blend in runs/<d>/blend/index.json (interpolate.py build)
-    --run-dir runs/L3/grpo_A          -> step_0 (the run's start adapter) + every checkpoint-N,
+    --run-dir runs/L3/grpo_A          -> step_0 (the start model + the fresh zero LoRA) + every checkpoint-N,
                                          with LoRA displacement from step_0
 
-Existing outputs are reused only if they cover every requested task / level with the same settings
-on the same data files (hashes recorded in each output); otherwise the model is re-evaluated.
---overwrite forces it.
+Existing outputs are reused only if they come from the same base and adapter (weights sha256) and cover every
+requested task / level with the same settings on the same data files (hashes recorded in each output); otherwise
+the model is re-evaluated. --overwrite forces it. Models are evaluated grouped by base, one base resident at a time.
 
 Examples
-    # launch-gate confirmation of the filtered set (fresh seed, two 8-sample groups per prompt)
+    # gate the merged starts (README section 2c), then confirm the filtered set (fresh seed, two 8-sample groups)
+    CUDA_VISIBLE_DEVICES=0 uv run python scripts/evaluate.py --difficulty L3 --starts \
+        --tasks conflict agree logprob --agree-samples 8 --out-dir results/L3/starts
     CUDA_VISIBLE_DEVICES=0 uv run python scripts/evaluate.py --difficulty L3 --starts \
         --tasks train_reward --train-reward-samples 16 --out-dir results/L3/confirm
     # one GRPO trajectory, split over 3 GPUs (run three processes with --shard 0/1/2)
@@ -41,7 +45,7 @@ from rl_strategy.adapters import displacement
 from rl_strategy.data import FILTERED_FILE, read_jsonl
 from rl_strategy.evaluation import (
     SEED_TRAIN_REWARD,
-    ModelHost,
+    HostPool,
     effective_sampling,
     sampling_params,
     task_agree,
@@ -50,6 +54,7 @@ from rl_strategy.evaluation import (
     task_reward,
 )
 from rl_strategy.provenance import git_state, now_iso, package_versions, read_json, sha256_file, write_json
+from rl_strategy.starts import adapter_base, identity, identity_matches, is_full_model, load_rl_starts
 
 TASKS = ("conflict", "agree", "logprob", "train_reward", "reward")
 # data/<d>/ files each task reads; their hashes decide whether an existing output is still valid
@@ -61,36 +66,36 @@ TASK_FILES = {
 }
 
 
+def model_from_path(path):
+    """(base, adapter): a merged start directory is a full model; an adapter runs on its recorded base."""
+    if is_full_model(path):
+        return path, None
+    return adapter_base(path), path
+
+
 def parse_model_specs(specs):
+    """[(name, base, adapter)]; `base` is the hub model itself."""
     out = []
     for spec in specs:
         if spec == "base":
-            out.append(("base", None))
-        elif "=" in spec:
+            out.append(("base", config.MODEL_ID, None))
+            continue
+        if "=" in spec:
             name, path = spec.split("=", 1)
-            out.append((name, path))
         else:
-            out.append((re.sub(r"[^A-Za-z0-9_.-]+", "_", spec.strip("/\\")), spec))
+            name, path = re.sub(r"[^A-Za-z0-9_.-]+", "_", spec.strip("/\\")), spec
+        out.append((name, *model_from_path(path)))
     return out
 
 
-def adapter_sha256(path):
-    if path is None:
-        return None
-    weights = os.path.join(path, "adapter_model.safetensors")
-    if not os.path.exists(weights):
-        raise SystemExit(f"adapter not found: {weights} (did its training finish? check its log)")
-    return sha256_file(weights)
-
-
-def is_complete(path, tasks, reward_difficulties, data_hashes, calib_hashes, settings=None, adapter=None):
+def is_complete(path, tasks, reward_difficulties, data_hashes, calib_hashes, settings=None, ident=None):
     """An existing output counts as done only if it covers every requested task/difficulty with the same
-    settings, every data file the requested tasks read has the hash recorded in it, and (when `adapter`
-    = (path, sha256) is given) it was produced by that exact adapter."""
+    settings, every data file the requested tasks read has the hash recorded in it, and (when `ident` is given,
+    see starts.identity) it was produced by that exact base model and adapter."""
     if not os.path.exists(path):
         return False
     s = read_json(path)
-    if adapter is not None and (s.get("adapter"), s.get("adapter_sha256")) != tuple(adapter):
+    if ident is not None and not identity_matches(s, ident):
         return False
     for key, value in (settings or {}).items():
         if s.get("settings", {}).get(key) != value:
@@ -109,31 +114,33 @@ def is_complete(path, tasks, reward_difficulties, data_hashes, calib_hashes, set
     return True
 
 
-def selected_starts(difficulty):
-    path = os.path.join("results", difficulty, "selected_starts.json")
-    if not os.path.exists(path):
-        raise SystemExit(f"{path} missing: run choose.py starts first")
-    sel = read_json(path)
-    return [("A", sel["A_START"]), ("B", sel["B_START"])]
+def rl_start_models(difficulty):
+    """The merged starts (gated or not: their gate is computed from these evaluations)."""
+    rl = load_rl_starts(difficulty, require_gate=False)
+    return [(side, rl[side]["model"], None) for side in ("A", "B")]
 
 
 def blend_models(difficulty):
     from rl_strategy.blend import load_index
 
-    return [(m["name"], m["path"]) for m in load_index(difficulty)["models"]]
+    return [(m["name"], *model_from_path(m["path"])) for m in load_index(difficulty)["models"]]
 
 
 def expand_run_dir(run_dir):
+    """step_0 = the start model with the run's fresh LoRA (zero update), then every checkpoint on the same base."""
     meta = read_json(os.path.join(run_dir, "run_meta.json"))
-    start = meta.get("start_adapter")
-    models = [("step_0", start)]
+    base = meta.get("start_model") or meta.get("model_id") or config.MODEL_ID
+    start = meta.get("lora_init") or meta.get("start_adapter")
+    models = [("step_0", base, start)]
     ckpts = []
     for path in glob.glob(os.path.join(run_dir, "checkpoint-*")):
         m = re.fullmatch(r"checkpoint-(\d+)", os.path.basename(path))
         if m and os.path.exists(os.path.join(path, "adapter_model.safetensors")):
             ckpts.append((int(m.group(1)), path))
     for step, path in sorted(ckpts):
-        models.append((f"step_{step}", path))
+        if adapter_base(path) != base:
+            raise SystemExit(f"{path} was trained on {adapter_base(path)}, but {run_dir}/run_meta.json says {base}")
+        models.append((f"step_{step}", base, path))
     return models, start, meta
 
 
@@ -141,7 +148,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--difficulty", choices=list(config.DIFFICULTIES))
     parser.add_argument("--models", nargs="*", default=[])
-    parser.add_argument("--starts", action="store_true", help="add A and B from results/<d>/selected_starts.json")
+    parser.add_argument("--starts", action="store_true", help="add the merged starts A and B (results/<d>/rl_starts.json)")
     parser.add_argument("--blend", action="store_true", help="add every blend in runs/<d>/blend/index.json")
     parser.add_argument("--run-dir")
     parser.add_argument("--tasks", nargs="+", choices=TASKS, required=True)
@@ -185,7 +192,7 @@ def main():
     run_meta = None
     models = parse_model_specs(args.models)
     if args.starts:
-        models += selected_starts(args.difficulty)
+        models += rl_start_models(args.difficulty)
     if args.blend:
         models += blend_models(args.difficulty)
     if args.run_dir:
@@ -202,19 +209,19 @@ def main():
     data = {}
     data_hashes = {}
     if needs_difficulty:
-        base = os.path.join("data", args.difficulty)
+        data_dir = os.path.join("data", args.difficulty)
         files = sorted({f for t in needs_difficulty for f in TASK_FILES[t]})
-        missing = [f for f in files if not os.path.exists(os.path.join(base, f))]
+        missing = [f for f in files if not os.path.exists(os.path.join(data_dir, f))]
         if missing:
-            parser.error(f"missing {missing} in {base}" + (" (run screen.py select first)"
-                                                            if FILTERED_FILE in missing else ""))
-        data_hashes = {f: sha256_file(os.path.join(base, f)) for f in files}
+            parser.error(f"missing {missing} in {data_dir}" + (" (run screen.py select first)"
+                                                                if FILTERED_FILE in missing else ""))
+        data_hashes = {f: sha256_file(os.path.join(data_dir, f)) for f in files}
         if {"conflict", "logprob"} & needs_difficulty:
-            data["conflict"] = read_jsonl(os.path.join(base, "conflict_eval.jsonl"))
+            data["conflict"] = read_jsonl(os.path.join(data_dir, "conflict_eval.jsonl"))
         if {"agree", "logprob"} & needs_difficulty:
-            data["agree"] = read_jsonl(os.path.join(base, "agree_eval.jsonl"))
+            data["agree"] = read_jsonl(os.path.join(data_dir, "agree_eval.jsonl"))
         if "train_reward" in needs_difficulty:
-            data["train_reward"] = read_jsonl(os.path.join(base, FILTERED_FILE))
+            data["train_reward"] = read_jsonl(os.path.join(data_dir, FILTERED_FILE))
     calib_hashes = {}
     if "reward" in args.tasks:
         data["reward"] = {}
@@ -224,26 +231,27 @@ def main():
             calib_hashes[d] = sha256_file(path)
 
     models = models[args.shard::args.num_shards]
-    shas = {name: adapter_sha256(path) for name, path in models}
+    idents = {name: identity(base, path) for name, base, path in models}
     todo = [
-        (name, path) for name, path in models
+        (name, base, path) for name, base, path in models
         if args.overwrite or not is_complete(os.path.join(args.out_dir, f"{name}.json"), args.tasks,
                                              args.reward_difficulties, data_hashes, calib_hashes,
-                                             expected_settings, adapter=(path, shas[name]))
+                                             expected_settings, ident=idents[name])
     ]
-    print(f"{len(todo)} model(s) to evaluate on shard {args.shard}/{args.num_shards}: {[n for n, _ in todo]}")
+    bases = list(dict.fromkeys(base for _, base, _ in todo))
+    todo.sort(key=lambda m: bases.index(m[1]))  # stable: one base model loaded at a time
+    print(f"{len(todo)} model(s) to evaluate on shard {args.shard}/{args.num_shards}: {[n for n, _, _ in todo]}")
     if not todo:
         return
 
-    host = ModelHost(device=args.device)
-    tok = host.tokenizer
+    hosts = HostPool(device=args.device, keep=1)
+    tok = hosts.tokenizer
 
-    for name, path in todo:
+    for name, base, path in todo:
         t0 = time.time()
         summary = {
             "model": name,
-            "adapter": path,
-            "adapter_sha256": shas[name],
+            **idents[name],
             "difficulty": args.difficulty,
             "run_dir": args.run_dir,
             "run_kind": run_meta.get("kind") if run_meta else None,
@@ -272,7 +280,7 @@ def main():
                     else displacement(path, start_adapter)
                 )
         records = []
-        with host.activate(path) as model:
+        with hosts.activate(base, path) as model:
             if not overrides:
                 summary["settings"]["effective_sampling"] = effective_sampling(model, tok)
             if "conflict" in args.tasks:

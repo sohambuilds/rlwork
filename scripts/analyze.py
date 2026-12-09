@@ -1,4 +1,4 @@
-"""Trajectory analysis: GRPO vs the agree-only SFT control, from the same A/B warm starts.
+"""Trajectory analysis: GRPO vs the agree-only SFT control, from the same merged A/B starts.
 
     uv run python scripts/analyze.py --difficulty L3
 
@@ -440,7 +440,7 @@ def main():
             os.path.join(out_dir, "gap_vs_step.png"))
     fig_gap(gaps, "competence", "agree accuracy, unfiltered set (mean of A and B)",
             "A/B strategy gap at matched competence", os.path.join(out_dir, "gap_vs_competence.png"))
-    fig_gap(gaps, "displacement", "LoRA ΔW displacement from warm start (mean of A and B)",
+    fig_gap(gaps, "displacement", "LoRA ΔW displacement from the start (mean of A and B)",
             "A/B strategy gap vs parameter movement", os.path.join(out_dir, "gap_vs_displacement.png"))
     fig_order(trajs, os.path.join(out_dir, "order_conditional.png"))
     fig_diagnostics(trajs, logs, os.path.join(out_dir, "diagnostics.png"))

@@ -1,8 +1,9 @@
 """End-to-end CPU smoke test with a tiny random Qwen3 model.
 
-Exercises every TRL 1.19 / PEFT 0.22 / transformers 5.26 code path the server will hit (SFT warm start,
-boundary screening of a pool chunk under two adapters, GRPO and the agree-only SFT control on the filtered
-set, adapter swapping, sampling, teacher forcing, displacement) without the 4B model or a GPU.
+Exercises every TRL 1.19 / PEFT 0.22 / transformers 5.26 code path the server will hit (SFT warm start, merging
+the starts into the base and creating the shared fresh LoRA, boundary screening of a pool chunk under both merged
+starts, GRPO and the agree-only SFT control from the merged starts, base-model and adapter swapping, sampling,
+teacher forcing, displacement) without the 4B model or a GPU.
 Numbers are meaningless; only the plumbing is tested.
 """
 
@@ -25,7 +26,7 @@ from rl_strategy.data import (
 )
 from rl_strategy.evaluation import (
     SEED_TRAIN_REWARD,
-    ModelHost,
+    HostPool,
     effective_sampling,
     sampling_params,
     task_agree,
@@ -34,7 +35,9 @@ from rl_strategy.evaluation import (
     task_reward,
     truncation_in,
 )
+from rl_strategy.provenance import sha256_file
 from rl_strategy.screening import expected_header, screen_chunk, start_identity
+from rl_strategy.starts import adapter_base, build_starts, load_rl_starts, record_gate
 
 pytestmark = [pytest.mark.network, pytest.mark.slow]
 
@@ -57,14 +60,24 @@ def test_pipeline_runs_end_to_end_on_cpu(tmp_path, monkeypatch):
     meta = json.load(open(os.path.join("runs", "sft", "A70", "run_meta.json")))
     assert meta["kind"] == "sft_warm" and meta["dataset_sha256"]
 
-    host = ModelHost(TINY, device="cpu", dtype=torch.float32)
-    tok = host.tokenizer
+    # Merge both warm starts into the base (the w = 1.00 path; a blend merges the same way) + the shared fresh LoRA.
+    sides = {s: {"name": f"{s}70", "path": p, "sha256": sha256_file(os.path.join(p, "adapter_model.safetensors")),
+                 "results": f"results/L3/sft_grid/{s}70.json"} for s, p in (("A", warm), ("B", warm_b))}
+    rl = build_starts("L3", "grid", sides, 1.0, base_id=TINY, dtype=torch.float32, log=lambda *_: None)
+    with pytest.raises(SystemExit, match="not gated"):
+        load_rl_starts("L3")
+    record_gate("L3", {"passed": True, "fails": [], "identity": {s: rl[s]["weights_sha256"] for s in "AB"}})
+    rl = load_rl_starts("L3")
+    init = rl["lora_init"]["path"]
 
-    # Screening of a few pool prompts under both starts (cheap stage, then strict on any survivors).
-    starts = start_identity({"A_START": warm, "B_START": warm_b})
+    hosts = HostPool(device="cpu", dtype=torch.float32, tokenizer_id=TINY, keep=2)
+    tok = hosts.tokenizer
+
+    # Screening of a few pool prompts under both merged starts (cheap stage, then strict on any survivors).
+    starts = start_identity(rl)
     rows = exp.rl_pool[:6]
     header = expected_header(0, rows, starts, sampling_params())
-    payload = screen_chunk(host, 0, rows, starts, header, device="cpu", batch_prompts=3)
+    payload = screen_chunk(hosts, 0, rows, starts, header, device="cpu", batch_prompts=3)
     assert payload["ids"] == [r["id"] for r in rows]
     for side in ("A", "B"):
         assert len(payload["results"]["cheap"][side]["correct"]) == 6
@@ -77,21 +90,35 @@ def test_pipeline_runs_end_to_end_on_cpu(tmp_path, monkeypatch):
     write_filtered("L3", interleave_orders(kl, lk), "data")
     assert len(verify_filtered_files("L3", "data")) == 3
 
-    grpo = train_grpo(warm, os.path.join(d, FILTERED_FILE), os.path.join("runs", "grpo_A"),
-                      model_id=TINY, max_steps=2, cpu=True, require_full_world=False)
+    expected = {"expected_init_sha256": rl["lora_init"]["sha256"]}
+    grpo = train_grpo(rl["A"]["model"], init, os.path.join(d, FILTERED_FILE), os.path.join("runs", "grpo_A"),
+                      tokenizer_id=TINY, max_steps=2, cpu=True, require_full_world=False,
+                      expected_start_sha256=rl["A"]["weights_sha256"], **expected)
     assert os.path.exists(os.path.join(grpo, "adapter_model.safetensors"))
-    assert json.load(open(os.path.join("runs", "grpo_A", "run_meta.json")))["start_adapter"] == warm
+    meta_grpo = json.load(open(os.path.join("runs", "grpo_A", "run_meta.json")))
+    assert meta_grpo["start_model"] == rl["A"]["model"] and meta_grpo["start_adapter"] == init
+    assert meta_grpo["optimizer_state"] == "fresh" and adapter_base(grpo) == rl["A"]["model"]
+    with pytest.raises(RuntimeError, match="never resume"):
+        train_grpo(rl["A"]["model"], init, os.path.join(d, FILTERED_FILE), os.path.join("runs", "grpo_A"),
+                   tokenizer_id=TINY, max_steps=2, cpu=True, require_full_world=False)
 
-    ctl = train_sft_control(warm, os.path.join(d, CONTROL_FILE), os.path.join("runs", "sftctl_A"),
-                            model_id=TINY, max_steps=2, cpu=True)
+    ctl = train_sft_control(rl["B"]["model"], init, os.path.join(d, CONTROL_FILE), os.path.join("runs", "sftctl_B"),
+                            tokenizer_id=TINY, max_steps=2, cpu=True,
+                            expected_start_sha256=rl["B"]["weights_sha256"], **expected)
     assert os.path.exists(os.path.join(ctl, "adapter_model.safetensors"))
+    meta_ctl = json.load(open(os.path.join("runs", "sftctl_B", "run_meta.json")))
+    # runs from A and from B trained byte-identical fresh LoRA
+    assert meta_ctl["lora_init_loaded_sha256"] == meta_grpo["lora_init_loaded_sha256"]
+    with pytest.raises(RuntimeError, match="not the start recorded"):
+        train_sft_control(rl["B"]["model"], init, os.path.join(d, CONTROL_FILE), os.path.join("runs", "x"),
+                          tokenizer_id=TINY, max_steps=2, cpu=True, expected_start_sha256=rl["A"]["weights_sha256"])
 
     # The SFT control has a real gradient, so its adapter must move. (GRPO with a tiny random model gets
     # zero reward and only truncated completions, which are masked, so its update is legitimately zero;
     # learning signal is checked on the server through frac_reward_zero_std / grad_norm.)
-    moved = displacement(ctl, warm)
+    moved = displacement(ctl, init)
     assert moved["effective_fro"] > 1e-6 and moved["n_modules"] > 0
-    assert displacement(warm, warm)["effective_fro"] == 0.0
+    assert displacement(init, None)["effective_fro"] == 0.0  # the fresh LoRA adds nothing at step 0
 
     # Exact blends of the two warm starts load and swap like any adapter (rank 2r); w = 1 reproduces A.
     from rl_strategy.blend import blend
@@ -103,9 +130,12 @@ def test_pipeline_runs_end_to_end_on_cpu(tmp_path, monkeypatch):
 
     conflict, agree, train = exp.conflict_eval[:6], exp.agree_eval[:6], kl[:2] + lk[:2]
     summaries = {}
-    for name, path in (("base", None), ("warm", warm), ("grpo", grpo), ("base_again", None), ("ctl", ctl),
-                       ("blend70", blend70), ("blend100", blend100)):
-        with host.activate(path) as model:
+    start_a, start_b = rl["A"]["model"], rl["B"]["model"]
+    for name, base, path in (("base", TINY, None), ("warm", TINY, warm), ("start_A", start_a, None),
+                             ("step0_A", start_a, init), ("grpo", start_a, grpo), ("base_again", TINY, None),
+                             ("ctl", start_b, ctl), ("start_B", start_b, None), ("warm_B", TINY, warm_b),
+                             ("blend70", TINY, blend70), ("blend100", TINY, blend100)):
+        with hosts.activate(base, path) as model:
             c, crec = task_conflict(model, tok, conflict, n=2, device="cpu", batch_prompts=4)
             a, _ = task_agree(model, tok, agree, n=2, device="cpu", batch_prompts=4)
             lp, _ = task_logprob(model, tok, conflict, agree, device="cpu", batch_size=4)
@@ -122,3 +152,8 @@ def test_pipeline_runs_end_to_end_on_cpu(tmp_path, monkeypatch):
     # Disabling adapters must give back exactly the base model.
     assert summaries["base"] == pytest.approx(summaries["base_again"], abs=1e-5)
     assert summaries["blend100"] == pytest.approx(summaries["warm"], abs=1e-4)
+    # the merged start is the warm start (float32 here; on the server the bf16 merge is re-gated), and the fresh
+    # LoRA leaves it exactly unchanged at step 0
+    assert summaries["start_A"] == pytest.approx(summaries["warm"], abs=1e-4)
+    assert summaries["start_B"] == pytest.approx(summaries["warm_B"], abs=1e-4)
+    assert summaries["step0_A"] == summaries["start_A"]

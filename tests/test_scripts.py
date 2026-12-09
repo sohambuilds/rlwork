@@ -65,20 +65,54 @@ def test_evaluate_redoes_outputs_with_different_sampling(tmp_path):
     assert not ev.is_complete(str(out), ["reward"], ["L1"], None, {"L1": "h"}, {**same, "reward_samples": 16})
 
 
-def test_evaluate_redoes_outputs_from_a_different_adapter(tmp_path):
-    """--starts writes A.json / B.json; re-chosen or retrained starts must not reuse them."""
+def _ident(adapter=None, sha=None, base=None, base_sha=None):
+    from rl_strategy import config
+
+    return {"base": base or config.MODEL_ID, "base_sha256": base_sha, "adapter": adapter, "adapter_sha256": sha}
+
+
+def test_evaluate_redoes_outputs_from_a_different_model(tmp_path):
+    """--starts writes A.json / B.json; re-merged or retrained starts must not reuse them."""
     import json
 
     ev = _load_script("evaluate")
     out = tmp_path / "A.json"
+    # written before merged starts existed: no "base", i.e. the hub model
     out.write_text(json.dumps({"tasks": {"train_reward": {}}, "adapter": "runs/L3/sft/A70/final",
                                "adapter_sha256": "s1", "data_sha256": {"rl_train_filtered.jsonl": "f1"}}))
     files = {"rl_train_filtered.jsonl": "f1"}
-    assert ev.is_complete(str(out), ["train_reward"], [], files, {}, adapter=("runs/L3/sft/A70/final", "s1"))
-    assert not ev.is_complete(str(out), ["train_reward"], [], files, {}, adapter=("runs/L3/sft/A80/final", "s1"))
-    assert not ev.is_complete(str(out), ["train_reward"], [], files, {}, adapter=("runs/L3/sft/A70/final", "s2"))
+    assert ev.is_complete(str(out), ["train_reward"], [], files, {}, ident=_ident("runs/L3/sft/A70/final", "s1"))
+    assert not ev.is_complete(str(out), ["train_reward"], [], files, {}, ident=_ident("runs/L3/sft/A80/final", "s1"))
+    assert not ev.is_complete(str(out), ["train_reward"], [], files, {}, ident=_ident("runs/L3/sft/A70/final", "s2"))
     assert not ev.is_complete(str(out), ["train_reward"], [], {"rl_train_filtered.jsonl": "f2"}, {},
-                              adapter=("runs/L3/sft/A70/final", "s1"))
+                              ident=_ident("runs/L3/sft/A70/final", "s1"))
+    # a merged start: identified by its weights, not by any adapter
+    out.write_text(json.dumps({"tasks": {"train_reward": {}}, **_ident(base="runs/L3/starts/A", base_sha="w1"),
+                               "data_sha256": files}))
+    assert ev.is_complete(str(out), ["train_reward"], [], files, {}, ident=_ident(base="runs/L3/starts/A", base_sha="w1"))
+    assert not ev.is_complete(str(out), ["train_reward"], [], files, {},
+                              ident=_ident(base="runs/L3/starts/A", base_sha="w2"))
+
+
+def test_run_dir_steps_share_the_start_model(tmp_path):
+    import json
+
+    from rl_strategy.provenance import write_json
+
+    ev = _load_script("evaluate")
+    run = tmp_path / "grpo_A"
+    write_json(str(run / "run_meta.json"), {"start_model": "runs/L3/starts/A", "lora_init": "runs/L3/starts/lora_init"})
+    for step, base in ((10, "runs/L3/starts/A"), (20, "runs/L3/starts/A")):
+        os.makedirs(run / f"checkpoint-{step}")
+        (run / f"checkpoint-{step}" / "adapter_model.safetensors").write_bytes(b"x")
+        (run / f"checkpoint-{step}" / "adapter_config.json").write_text(json.dumps({"base_model_name_or_path": base}))
+    models, start, _ = ev.expand_run_dir(str(run))
+    assert start == "runs/L3/starts/lora_init"
+    assert [(n, b) for n, b, _ in models] == [("step_0", "runs/L3/starts/A"), ("step_10", "runs/L3/starts/A"),
+                                              ("step_20", "runs/L3/starts/A")]
+    (run / "checkpoint-20" / "adapter_config.json").write_text(json.dumps({"base_model_name_or_path": "runs/L3/starts/B"}))
+    with pytest.raises(SystemExit, match="trained on"):
+        ev.expand_run_dir(str(run))
 
 
 def test_launch_gate_rules():
@@ -157,6 +191,48 @@ def test_select_blend_picks_the_weakest_w_in_the_window(tmp_path, monkeypatch):
     write_json("results/L3/blend/Aw60.json", summary("runs/L3/blend/Aw60", "stale", 0.6))
     with pytest.raises(SystemExit, match="evaluate.py --blend"):
         ch.select_blend("L3", "results/L3/blend", "results/L3/sft_grid")
+
+
+def test_merged_starts_are_regated_on_their_own_measurements(tmp_path, monkeypatch):
+    from rl_strategy.provenance import write_json
+    from rl_strategy.starts import load_rl_starts
+
+    ch = _load_script("choose")
+    monkeypatch.chdir(tmp_path)
+
+    def summary(ident, S, margin):
+        return {**ident, "tasks": {
+            "conflict": {"S": S, "P_pos": 0.03, "r_kite_first": S, "r_lamp_first": S, "format_parse_rate": 0.99,
+                         "strategy_classifiable_rate": 0.3},
+            "agree": {"accuracy": 0.42, "format_parse_rate": 0.99},
+            "logprob": {"conflict": {"mean_margin_total": margin, "mean_q": S}}}}
+
+    rl = {"source": "blend", "w": 0.7, "dtype": "bfloat16", "question": "amplification: ...",
+          "base_model": "Qwen/Qwen3-4B-Instruct-2507", "gate": None, "lora_init": {"path": "x", "sha256": "i"}}
+    for side, S in (("A", 0.74), ("B", 0.27)):
+        src = {"name": f"{side}w70", "path": f"runs/L3/blend/{side}w70", "sha256": f"a{side}",
+               "results": f"results/L3/blend/{side}w70.json"}
+        rl[side] = {"model": f"runs/L3/starts/{side}", "weights_sha256": f"w{side}", "source_adapter": src,
+                    "fidelity": {"relative_error": 0.01, "update_lost_fraction": 0.02}}
+        write_json(src["results"], summary(_ident(src["path"], src["sha256"]), S, (S - 0.5) * 8))
+        write_json(f"results/L3/starts/{side}.json",
+                   summary(_ident(base=rl[side]["model"], base_sha=f"w{side}"), S + 0.01, (S - 0.5) * 8))
+    write_json("results/L3/rl_starts.json", rl)
+
+    ch.gate_merged("L3", "results/L3/starts")
+    gate = load_rl_starts("L3")["gate"]
+    assert gate["passed"] and gate["rows"]["A"]["S"] == pytest.approx(0.75) and gate["pre_merge_rows"]["A"]["S"] == 0.74
+
+    # the merge pushed A out of the window: refused, and nothing downstream will load these starts
+    write_json("results/L3/starts/A.json", summary(_ident(base="runs/L3/starts/A", base_sha="wA"), 0.83, 2.6))
+    with pytest.raises(SystemExit):
+        ch.gate_merged("L3", "results/L3/starts")
+    with pytest.raises(SystemExit, match="failed their gate"):
+        load_rl_starts("L3")
+    # results for other start weights are refused outright
+    write_json("results/L3/starts/A.json", summary(_ident(base="runs/L3/starts/A", base_sha="old"), 0.74, 1.9))
+    with pytest.raises(SystemExit, match="evaluate.py --starts"):
+        ch.gate_merged("L3", "results/L3/starts")
 
 
 def test_sampling_overrides_only_touch_what_is_given():

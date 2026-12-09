@@ -1,5 +1,9 @@
 """Training entry points: warm-start SFT, agree-only SFT control, GRPO.
 
+GRPO and the SFT controls start from a MERGED start model (runs/<d>/starts/A|B, README section 2c) with the
+shared fresh LoRA (runs/<d>/starts/lora_init): the init is checked byte-identical in memory before training, the
+optimiser state is always fresh (runs never resume), and an output dir that already holds checkpoints is refused.
+
 All optimiser settings are passed explicitly (SFTConfig and GRPOConfig have different defaults).
 
 Ordering:
@@ -10,16 +14,18 @@ Ordering:
     prompts 0, 1, 2, ... in groups of PROMPTS_PER_STEP per optimiser step.
 """
 
+import glob
 import os
 
 import torch
 from datasets import load_dataset
-from peft import LoraConfig, PeftModel, get_peft_model
+from peft import LoraConfig, PeftModel
 from transformers import AutoModelForCausalLM, AutoTokenizer
 from trl import GRPOConfig, GRPOTrainer, SFTConfig, SFTTrainer
 
 from . import config
 from .provenance import run_metadata, sha256_file, write_json
+from .starts import hash_weights, norm, verify_lora_init, weights_identity
 from .task import completion_text, parse_answer
 
 
@@ -143,16 +149,38 @@ def correctness_reward(completions, target, log_extra=None, log_metric=None, **k
     return rewards
 
 
-def _load_policy(model_id: str, adapter: str | None, cpu: bool):
+def _load_policy(start_model: str, init_adapter: str, cpu: bool):
+    """The frozen merged start plus the shared fresh LoRA, trainable. Checkpoints record the start as their base."""
     dtype = torch.float32 if cpu else torch.bfloat16
-    base = AutoModelForCausalLM.from_pretrained(model_id, dtype=dtype, use_kernels=False)
-    if adapter is None:
-        return get_peft_model(base, lora_config())  # smoke tests only
-    return PeftModel.from_pretrained(base, adapter, is_trainable=True)
+    base = AutoModelForCausalLM.from_pretrained(start_model, dtype=dtype, use_kernels=False)
+    model = PeftModel.from_pretrained(base, init_adapter, is_trainable=True)
+    model.peft_config["default"].base_model_name_or_path = norm(start_model)
+    return model
 
 
-def _tokenizer(model_id: str):
-    tok = AutoTokenizer.from_pretrained(model_id)
+def _check_start(start_model: str, init_adapter: str, expected_start: str | None, expected_init: str | None) -> dict:
+    """Identity of the frozen start and the shared init, checked against rl_starts.json when the values are given.
+    Rank 0 also re-hashes the start weights (about 8 GB) to be sure they are the ones that were gated."""
+    recorded = weights_identity(start_model)
+    if expected_start is not None and recorded != expected_start:
+        raise RuntimeError(f"{start_model} is not the start recorded in rl_starts.json")
+    init_sha = sha256_file(os.path.join(init_adapter, "adapter_model.safetensors"))
+    if expected_init is not None and init_sha != expected_init:
+        raise RuntimeError(f"{init_adapter} is not the LoRA init recorded in rl_starts.json")
+    if rank() == 0 and hash_weights(start_model)[1] != recorded:
+        raise RuntimeError(f"{start_model} weights changed since they were merged and gated")
+    return {"start_model": norm(start_model), "start_weights_sha256": recorded,
+            "lora_init": norm(init_adapter), "lora_init_sha256": init_sha}
+
+
+def _refuse_existing_checkpoints(output_dir: str) -> None:
+    if glob.glob(os.path.join(output_dir, "checkpoint-*")) or os.path.exists(os.path.join(output_dir, "final")):
+        raise RuntimeError(f"{output_dir} already holds checkpoints. Runs never resume (fresh optimiser state): "
+                           "use a new --output or delete the old run.")
+
+
+def _tokenizer(tokenizer_id: str):
+    tok = AutoTokenizer.from_pretrained(tokenizer_id)
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
     return tok
@@ -196,21 +224,25 @@ def train_warm_sft(dataset_path: str, output_dir: str, *, model_id: str = config
     return final
 
 
-def train_sft_control(adapter: str, dataset_path: str, output_dir: str, *,
-                      model_id: str = config.MODEL_ID, max_steps: int = config.CONTROL_STEPS,
-                      lr: float = config.CONTROL_LR, cpu: bool = False) -> str:
+def train_sft_control(start_model: str, init_adapter: str, dataset_path: str, output_dir: str, *,
+                      tokenizer_id: str = config.MODEL_ID, max_steps: int = config.CONTROL_STEPS,
+                      lr: float = config.CONTROL_LR, cpu: bool = False, expected_start_sha256: str | None = None,
+                      expected_init_sha256: str | None = None) -> str:
     n = world_size()
-    _write_meta(output_dir, kind="sft_control", model_id=model_id, start_adapter=adapter,
-                dataset=dataset_path, dataset_sha256=sha256_file(dataset_path),
-                max_steps=max_steps, lr=lr, world_size=n,
-                primary=(lr == config.CONTROL_LR))
+    _refuse_existing_checkpoints(output_dir)
+    start = _check_start(start_model, init_adapter, expected_start_sha256, expected_init_sha256)
     dataset = load_dataset("json", data_files=dataset_path, split="train")
     trainer = SFTTrainer(
-        model=_load_policy(model_id, adapter, cpu),
+        model=_load_policy(start_model, init_adapter, cpu),
         args=sft_control_config(output_dir, n_procs=n, max_steps=max_steps, lr=lr, cpu=cpu),
         train_dataset=dataset,
-        processing_class=_tokenizer(model_id),
+        processing_class=_tokenizer(tokenizer_id),
     )
+    loaded = verify_lora_init(trainer.model, init_adapter)
+    _write_meta(output_dir, kind="sft_control", model_id=tokenizer_id, **start, start_adapter=start["lora_init"],
+                lora_init_loaded_sha256=loaded, optimizer_state="fresh", dataset=dataset_path,
+                dataset_sha256=sha256_file(dataset_path), max_steps=max_steps, lr=lr, world_size=n,
+                primary=(lr == config.CONTROL_LR))
     trainer.train()
     final = os.path.join(output_dir, "final")
     trainer.save_model(final)
@@ -219,26 +251,30 @@ def train_sft_control(adapter: str, dataset_path: str, output_dir: str, *,
     return final
 
 
-def train_grpo(adapter: str | None, dataset_path: str, output_dir: str, *,
-               model_id: str = config.MODEL_ID, max_steps: int = config.GRPO_STEPS,
-               cpu: bool = False, require_full_world: bool = True) -> str:
+def train_grpo(start_model: str, init_adapter: str, dataset_path: str, output_dir: str, *,
+               tokenizer_id: str = config.MODEL_ID, max_steps: int = config.GRPO_STEPS, cpu: bool = False,
+               require_full_world: bool = True, expected_start_sha256: str | None = None,
+               expected_init_sha256: str | None = None) -> str:
     n = world_size()
     if require_full_world and n != config.NUM_GPUS:
         raise RuntimeError(
             f"GRPO must run on {config.NUM_GPUS} processes (got {n}) so that each optimiser step sees "
             f"{config.PROMPTS_PER_STEP} prompt groups. Launch with torchrun --nproc_per_node={config.NUM_GPUS}."
         )
-    _write_meta(output_dir, kind="grpo", model_id=model_id, start_adapter=adapter,
-                dataset=dataset_path, dataset_sha256=sha256_file(dataset_path),
-                max_steps=max_steps, world_size=n)
+    _refuse_existing_checkpoints(output_dir)
+    start = _check_start(start_model, init_adapter, expected_start_sha256, expected_init_sha256)
     dataset = load_dataset("json", data_files=dataset_path, split="train")
     trainer = GRPOTrainer(
-        model=_load_policy(model_id, adapter, cpu),
+        model=_load_policy(start_model, init_adapter, cpu),
         args=grpo_config(output_dir, max_steps=max_steps, cpu=cpu),
         reward_funcs=correctness_reward,
         train_dataset=dataset,
-        processing_class=_tokenizer(model_id),
+        processing_class=_tokenizer(tokenizer_id),
     )
+    loaded = verify_lora_init(trainer.model, init_adapter)
+    _write_meta(output_dir, kind="grpo", model_id=tokenizer_id, **start, start_adapter=start["lora_init"],
+                lora_init_loaded_sha256=loaded, optimizer_state="fresh", dataset=dataset_path,
+                dataset_sha256=sha256_file(dataset_path), max_steps=max_steps, world_size=n)
     trainer.train()
     final = os.path.join(output_dir, "final")
     trainer.save_model(final)

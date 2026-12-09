@@ -17,6 +17,8 @@ KL, LK, KL, ... It depends only on the pool order and the per-chunk results: scr
 needed, or spreading chunks over a different number of GPUs, cannot change it. Seeds are fixed per
 (stage, chunk) and shared by A and B (common random numbers).
 
+The starts are the two MERGED start models (results/<d>/rl_starts.json, README section 2c), both resident.
+
 Selection happens once. The confirmation (evaluate.py --tasks train_reward, a different seed) judges the
 frozen set as a whole and is never used to drop individual prompts.
 """
@@ -27,7 +29,6 @@ import os
 import time
 
 from . import config
-from .provenance import sha256_file
 from .task import parse_answer
 
 SIDES = ("A", "B")
@@ -65,13 +66,10 @@ def survivors(ids: list[str], cheap_a: list[int], cheap_b: list[int], n: int) ->
     return [i for i, ca, cb in zip(ids, cheap_a, cheap_b) if mixed(ca, n) or mixed(cb, n)]
 
 
-def start_identity(selected: dict) -> dict:
-    """{'A': {'path', 'sha256'}, 'B': ...} from results/<d>/selected_starts.json."""
-    out = {}
-    for side in SIDES:
-        path = selected[f"{side}_START"]
-        out[side] = {"path": path, "sha256": sha256_file(os.path.join(path, "adapter_model.safetensors"))}
-    return out
+def start_identity(rl: dict) -> dict:
+    """{'A': {'path', 'sha256'}, 'B': ...}: the merged start models and their weights identity, from
+    results/<d>/rl_starts.json."""
+    return {side: {"path": rl[side]["model"], "sha256": rl[side]["weights_sha256"]} for side in SIDES}
 
 
 def expected_header(k: int, chunk_rows: list[dict], starts: dict, sampling: dict) -> dict:
@@ -180,16 +178,17 @@ def _correct_counts(model, tokenizer, rows, n, *, seed, device, batch_prompts):
     return correct, parsed
 
 
-def screen_chunk(host, k: int, chunk_rows: list[dict], starts: dict, header: dict, *,
+def screen_chunk(hosts, k: int, chunk_rows: list[dict], starts: dict, header: dict, *,
                  device: str, batch_prompts: int) -> dict:
-    """Cheap stage under A and B, then the strict stage on the survivors. Returns the chunk payload."""
+    """Cheap stage under A and B, then the strict stage on the survivors. Returns the chunk payload.
+    `hosts` is an evaluation.HostPool holding both merged start models."""
     t0 = time.time()
-    tok = host.tokenizer
+    tok = hosts.tokenizer
     ids = [r["id"] for r in chunk_rows]
     results = {"cheap": {}, "strict": {}}
-    # Cheap stage A then B; strict stage B then A (one adapter swap fewer). Batches hold ~512 sequences.
+    # Cheap stage A then B; strict stage B then A. Batches hold ~512 sequences.
     for side in SIDES:
-        with host.activate(starts[side]["path"]) as model:
+        with hosts.activate(starts[side]["path"]) as model:
             c, p = _correct_counts(model, tok, chunk_rows, header["cheap"]["n"], seed=header["cheap"]["seed"],
                                    device=device, batch_prompts=batch_prompts)
         results["cheap"][side] = {"correct": c, "parsed": p}
@@ -200,7 +199,7 @@ def screen_chunk(host, k: int, chunk_rows: list[dict], starts: dict, header: dic
     for side in ("B", "A"):
         c, p = [], []
         if kept_rows:
-            with host.activate(starts[side]["path"]) as model:
+            with hosts.activate(starts[side]["path"]) as model:
                 c, p = _correct_counts(model, tok, kept_rows, header["strict"]["n"],
                                        seed=header["strict"]["seed"], device=device,
                                        batch_prompts=max(1, batch_prompts // 2))

@@ -79,6 +79,10 @@ LORA_R = 16
 LORA_ALPHA = 32
 LORA_DROPOUT = 0.0
 LORA_TARGET_MODULES = "all-linear"
+# GRPO and the SFT controls start from a MERGED start model (warm-start update folded into the base weights,
+# README section 2c) and train one fresh LoRA, created once with this seed and loaded byte-identically by
+# every run (B = 0, so step 0 is exactly the start model). Optimiser state is always fresh.
+LORA_INIT_SEED = SEED + 301
 
 # --------------------------------------------------------------------------------------
 # Optimiser settings, stated explicitly so SFTConfig and GRPOConfig defaults can't diverge

@@ -1,11 +1,14 @@
-"""Evaluation with one resident base model and LoRA adapters swapped in and out.
+"""Evaluation with resident base models (the hub base or a merged start) and LoRA adapters swapped in and out.
 
 Prompt tokenisation and the sampling GenerationConfig mirror TRL 1.19's GRPOTrainer
 (`_tokenize_prompts` and the transformers generation branch of `__init__`), so sampled evaluation
 measures the same stochastic policy that GRPO samples from.
 """
 
+import collections
 import contextlib
+import gc
+import os
 
 import torch
 from peft import PeftModel
@@ -134,12 +137,16 @@ def _pad(seqs: list[list[int]], pad_id: int, side: str) -> tuple[torch.Tensor, t
 
 
 class ModelHost:
-    """Holds the base model on one device; `activate(path)` swaps the LoRA adapter (None = base)."""
+    """Holds one base model on one device; `activate(path)` swaps the LoRA adapter (None = the base itself).
 
-    def __init__(self, model_id: str = config.MODEL_ID, device: str = "cuda:0", dtype=torch.bfloat16):
+    A merged start directory carries no tokenizer: the pilot's tokenizer (config.MODEL_ID) is used for it."""
+
+    def __init__(self, model_id: str = config.MODEL_ID, device: str = "cuda:0", dtype=torch.bfloat16,
+                 tokenizer=None):
         self.model_id = model_id
         self.device = device
-        self.tokenizer = load_tokenizer(model_id)
+        self.tokenizer = tokenizer if tokenizer is not None else load_tokenizer(
+            config.MODEL_ID if os.path.isdir(model_id) else model_id)
         self.model = AutoModelForCausalLM.from_pretrained(model_id, dtype=dtype, use_kernels=False).to(device)
         self.model.eval()
         self._current = None
@@ -169,6 +176,32 @@ class ModelHost:
         self._current = name
         self.model.eval()
         yield self.model
+
+
+class HostPool:
+    """Resident base models keyed by hub id or merged-start path, each a ModelHost with swappable adapters.
+    At most `keep` stay on the device (least recently used dropped first): screening keeps A and B, evaluation 1."""
+
+    def __init__(self, device: str = "cuda:0", dtype=torch.bfloat16, tokenizer_id: str = config.MODEL_ID,
+                 keep: int = 2):
+        self.device, self.dtype, self.keep = device, dtype, keep
+        self.tokenizer = load_tokenizer(tokenizer_id)
+        self.hosts = collections.OrderedDict()
+
+    def host(self, base: str) -> ModelHost:
+        if base in self.hosts:
+            self.hosts.move_to_end(base)
+            return self.hosts[base]
+        while self.hosts and len(self.hosts) >= self.keep:
+            self.hosts.popitem(last=False)
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        self.hosts[base] = ModelHost(base, device=self.device, dtype=self.dtype, tokenizer=self.tokenizer)
+        return self.hosts[base]
+
+    def activate(self, base: str, adapter_path: str | None = None):
+        return self.host(base).activate(adapter_path)
 
 
 # ----------------------------------------------------------------------------------------

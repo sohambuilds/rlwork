@@ -52,9 +52,10 @@ optimised policy identical. `check_env.py --load-model` verifies that nothing fr
 
 ```
 src/rl_strategy/   config (frozen constants + gates) · task · data · screening · metrics · adapters · blend
-                   evaluation (one resident base model, swapped LoRA adapters) · training · provenance
-scripts/           check_env · make_data · evaluate · choose · interpolate · screen · train_sft · train_grpo
-                   write_manifest · analyze · inspect_samples · sft_grid.sh
+                   starts (merged start models + the shared fresh LoRA) · training · provenance
+                   evaluation (resident base models: the hub model or merged starts; swapped LoRA adapters)
+scripts/           check_env · make_data · evaluate · choose · interpolate · merge_starts · screen · train_sft
+                   train_grpo · write_manifest · analyze · inspect_samples · sft_grid.sh
 tests/             CPU tests; `-m network` needs the HF Hub; `-m slow` is the tiny-model end-to-end run
 data/ runs/ results/ plots/   generated (git-ignored); results/L3/manifest.json records hashes + commit
 ```
@@ -110,8 +111,8 @@ wait
 uv run python scripts/choose.py starts --difficulty L3      # writes results/L3/selected_starts.json
 ```
 
-`choose.py starts` picks the **weakest** mixture that passes every gate. Every later step reads the
-two adapters from `selected_starts.json` (`--start A|B`, `--starts`).
+`choose.py starts` picks the **weakest** mixture that passes every gate. `interpolate.py` (§2b) and the
+w = 1.00 fallback (§2c) read the pair from `selected_starts.json`. RL itself starts from the merged models of §2c.
 
 | gate | threshold |
 |---|---|
@@ -187,10 +188,55 @@ Reading the sweep. Each w is tagged *positional*, *weak*, *in window* or *satura
 * **w = 0.50.** If C alone has low P_pos, the shared update by itself carries the non-positional
   behaviour, and the strategy sits in the difference.
 
-**Next, not yet implemented:** the chosen pair, or the w = 1.00 fallback, is merged into the base
-weights, and GRPO and the SFT controls each attach a fresh, identically initialised LoRA. A and B then
-differ only in their starting policy, not in their trainable factors. **Do not run §3 until then.**
-Screening depends on the final start models.
+Whichever way it reads, continue with §2c. Screening depends on the final start models.
+
+## 2c. Merge the chosen starts → re-gate them
+
+GRPO and the SFT controls do not continue training the warm-start or blended adapters. Both sides are
+folded into the base weights, and every run trains one fresh LoRA that is identical for A and B:
+
+```
+chosen adapters (the blend pair of §2b, or the w = 1.00 grid pair)
+  → exact update s·B·A in float64, added to the bf16 base weights, rounded to bf16 once
+  → saved as a full model, reloaded, compared bit for bit
+  → re-evaluated and re-gated: this bf16 checkpoint IS the experimental start policy
+  → one fresh LoRA (seed LORA_INIT_SEED, lora_B = 0), shared by every run, checked byte-identical in memory
+  → fresh optimiser state (runs never resume) → GRPO / matched SFT control
+```
+
+A and B then differ only in their frozen starting weights, not in their trainable factors. Upcasting the
+stored bf16 weights recovers no precision; the merge only avoids extra roundings of the update. How much of
+the update the bf16 weights keep depends on the layer and on the size of the update, so `merge_starts.py`
+reports it and the merged models are measured again.
+
+```bash
+uv run python scripts/merge_starts.py --difficulty L3 --from blend   # the pair chosen in §2b; CPU, ~16 GB RAM, writes 2 x ~8 GB
+```
+
+If §2b found no blended pair in the window, use the committed pair instead (w = 1.00, narrowed question):
+
+```bash
+uv run python scripts/merge_starts.py --difficulty L3 --from grid
+```
+
+```bash
+mkdir -p results/L3/starts
+CUDA_VISIBLE_DEVICES=0 uv run python scripts/evaluate.py --difficulty L3 --starts --tasks conflict agree logprob --agree-samples 8 --out-dir results/L3/starts --shard 0 --num-shards 2 > results/L3/starts/eval_0.log 2>&1 &
+CUDA_VISIBLE_DEVICES=1 uv run python scripts/evaluate.py --difficulty L3 --starts --tasks conflict agree logprob --agree-samples 8 --out-dir results/L3/starts --shard 1 --num-shards 2 > results/L3/starts/eval_1.log 2>&1 &
+wait
+```
+
+```bash
+uv run python scripts/choose.py merged --difficulty L3      # records the gate in results/L3/rl_starts.json
+```
+
+`merge_starts.py` prints, per side, how faithfully the bf16 weights carry the update (relative error, and
+the fraction of updated entries that rounding left unchanged), plus the weights sha256 and the LoRA init's
+sha256. `choose.py merged` shows each merged start next to its pre-merge adapter. The seeds are the same, so
+any difference comes from the merge alone. It then applies the gate the pair was chosen by: the blend window
+(§2b), or the grid floors (§2) for the w = 1.00 fallback. If the merge moves a blended pair out of the window,
+stop and report. Another w that passed §2b can be merged with `--from blend --w 0.75 --overwrite`.
+Every later step reads `results/L3/rl_starts.json` and refuses ungated, failed or changed starts.
 
 ## 3. Boundary screening under both starts
 
@@ -207,7 +253,8 @@ uv run python scripts/screen.py status --difficulty L3      # any time, also whi
 uv run python scripts/screen.py select --difficulty L3      # once: writes the training set
 ```
 
-The pool is screened in chunks of 600 prompts (300 KITE-first + 300 LAMP-first), each under **both** starts:
+The pool is screened in chunks of 600 prompts (300 KITE-first + 300 LAMP-first), each under **both** merged
+starts (gated in §2c; each GPU keeps both models loaded, 2 × ~8 GB):
 
 1. **cheap**: 8 samples per prompt. Keep prompts whose outcomes are mixed under A *or* B.
 2. **strict**: 16 fresh samples per survivor. A prompt is a boundary prompt iff it is correct
@@ -216,8 +263,8 @@ The pool is screened in chunks of 600 prompts (300 KITE-first + 300 LAMP-first),
 The training set is the first 720 KITE-first and the first 720 LAMP-first boundary prompts in pool
 order, interleaved so that every GRPO step sees 6 + 6. Screening more chunks, or using a different
 number of GPUs, cannot change it. The run stops by itself once the screened prefix suffices. It can be
-interrupted and restarted. A chunk is reused only if the pool rows, both adapters (sha256), seeds and
-sampling all match. `select` writes `data/L3/rl_train_filtered.jsonl` and `data/L3/sft_control.jsonl`
+interrupted and restarted. A chunk is reused only if the pool rows, both start models (weights sha256),
+seeds and sampling all match. `select` writes `data/L3/rl_train_filtered.jsonl` and `data/L3/sft_control.jsonl`
 (the same prompts with the correct answer), plus `results/L3/screen/selection.json` (yields,
 histograms, hashes). If `status` warns that the pool is too small at the observed yield, raise
 `N_RL_POOL` in `config.py` and rerun `make_data.py`. A larger pool only appends rows, so screened chunks stay valid.
@@ -229,8 +276,8 @@ CUDA_VISIBLE_DEVICES=0 uv run python scripts/evaluate.py --difficulty L3 --start
 uv run python scripts/choose.py launch --difficulty L3      # writes results/L3/launch_gate.json
 ```
 
-16 samples per prompt with a seed never used in screening (two independent 8-sample groups per
-prompt). This judges the **frozen set as a whole**. It is never used to drop individual prompts,
+`--starts` evaluates the two merged starts. 16 samples per prompt with a seed never used in screening (two
+independent 8-sample groups per prompt). This judges the **frozen set as a whole**. It is never used to drop individual prompts,
 because that would select on sampling noise.
 
 | launch gate (each start, frozen filtered set) | threshold |
@@ -249,19 +296,24 @@ CUDA_VISIBLE_DEVICES=0,1,2 uv run torchrun --standalone --nproc_per_node=3 scrip
 cat runs/L3/smoke_grpo/peak_memory_rank*.json
 ```
 
-Expect well under 40 GB per GPU. If it OOMs, report back. `GRPO_PER_DEVICE_BATCH` falls back to 6 or 4
+Expect well under 40 GB per GPU. If it OOMs, report back. A run refuses an output dir that already holds
+checkpoints (runs never resume), so delete `runs/L3/smoke_grpo` before repeating the smoke test. `GRPO_PER_DEVICE_BATCH` falls back to 6 or 4
 in `config.py`, and the SFT control batch follows it automatically.
 
 ## 6. Freeze
 
-Send me the `choose.py starts`, `screen.py select` and `choose.py launch` outputs. I record the selection
-and commit, you pull. Then:
+Send me the `choose.py blend`, `merge_starts.py`, `choose.py merged`, `screen.py select` and
+`choose.py launch` outputs. I record the selection and commit, you pull. Then:
 
 ```bash
-uv run python scripts/write_manifest.py --difficulty L3   # refuses uncommitted changes, unchecked data or a failed launch gate
+uv run python scripts/write_manifest.py --difficulty L3   # refuses uncommitted changes, unchecked data, changed starts or a failed launch gate
 ```
 
 ## 7. Matched runs
+
+Every run loads its merged start (`--start A|B`, from `rl_starts.json`) and the same fresh LoRA. Before the
+first step it checks the start's weights hash and that the trainable tensors equal the shared init byte for
+byte. It records both checks in `run_meta.json`.
 
 ```bash
 # GRPO: all 3 GPUs, one run at a time; identical except --start/--output
@@ -294,7 +346,8 @@ done; wait
 uv run python scripts/analyze.py --difficulty L3
 ```
 
-Each trajectory includes step 0 (the warm start, from `run_meta.json`) and every checkpoint (10…120).
+Each trajectory includes step 0 (the merged start with the fresh LoRA, whose update is exactly zero, from
+`run_meta.json`) and every checkpoint (10…120). Displacement is the LoRA ΔW from that step 0.
 Three things are measured separately:
 
 * **filtered-train reward** (`train_reward`, 8 samples on the 1440 training prompts)
@@ -363,6 +416,7 @@ uv run pytest -q -m network                   # real Qwen tokenizer + tiny-model
 | marginal KITE rate | order-conditional r_KF, r_LF → S and P_pos | "use first/second reading" also gets full reward |
 | early-stopped 100%-label SFT, anchors front-loaded | fixed 64-step mirrored mixtures (55/60/70/80[/90]), per-order balanced, nested, anchors interleaved | equal training for A and B; mirror-image supervision |
 | ~70/30 starts from SFT checkpoints | if the weakest passing mixture is committed (it is: 0.99 / 0.006), exact weight-space blends A_w = w·Δ_A + (1−w)·Δ_B and the mirror B_w, weakest w with 0.65 ≤ S_A ≤ 0.80, 0.20 ≤ S_B ≤ 0.35, P_pos ≤ 0.15 | mixed-label SFT learns the majority rule outright; the blend keeps the mirror exact and the shared update at full strength |
+| GRPO / SFT control continue the warm-start LoRA | the chosen pair is merged into the base (float64 update, one rounding to bf16, reload checked, re-gated); every run trains one fresh LoRA, byte-identical for A and B, with fresh optimiser state | A and B differ only in the start policy, not in their trainable factors; the saved bf16 model is the measured start |
 | `shuffle_dataset=False` assumed sequential | SFT also sets `train_sampling_strategy="sequential"` | transformers 5.26 Trainer samples randomly by default; TRL's flag only pre-shuffles |
 | 3 prompt groups / step | 12 (8/device × 3 GPUs × 4 accum) | less noise; smoke-tested for memory first |
 | SFT control "if the effect appears" | built from the start, from both starts, on the same filtered prompts/order/steps/LR | decides whether the effect is RL-specific |

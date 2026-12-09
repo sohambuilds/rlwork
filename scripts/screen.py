@@ -5,10 +5,11 @@
     uv run python scripts/screen.py status --difficulty L3
     uv run python scripts/screen.py select --difficulty L3      # writes the filtered set, once
 
-Reads the starts from results/<d>/selected_starts.json. Each chunk is written atomically to
-results/<d>/screen/chunk_NNNN.json and reused only if it matches the current pool chunk, both start
-adapters (sha256), the sample counts, the seeds and the sampling settings, so the run is resumable and
-a changed start is never mixed with old results. See src/rl_strategy/screening.py for the rule.
+Reads the two gated merged starts from results/<d>/rl_starts.json (README section 2c) and keeps both resident on
+the GPU (2 x ~8 GB). Each chunk is written atomically to results/<d>/screen/chunk_NNNN.json and reused only if it
+matches the current pool chunk, both start models (weights sha256), the sample counts, the seeds and the sampling
+settings, so the run is resumable and a changed start is never mixed with old results. See
+src/rl_strategy/screening.py for the rule.
 """
 
 import argparse
@@ -27,7 +28,7 @@ from rl_strategy.data import (
     write_filtered,
 )
 from rl_strategy.evaluation import sampling_params
-from rl_strategy.provenance import now_iso, read_json, sha256_file, write_json
+from rl_strategy.provenance import now_iso, sha256_file, write_json
 from rl_strategy.screening import (
     chunk_slices,
     collect,
@@ -39,14 +40,12 @@ from rl_strategy.screening import (
     start_identity,
     write_chunk,
 )
+from rl_strategy.starts import load_rl_starts
 
 
 def setup(difficulty):
     pool = read_jsonl(os.path.join(experiment_dir(difficulty), POOL_FILE))
-    sel_path = os.path.join("results", difficulty, "selected_starts.json")
-    if not os.path.exists(sel_path):
-        sys.exit(f"{sel_path} missing: run choose.py starts first")
-    starts = start_identity(read_json(sel_path))
+    starts = start_identity(load_rl_starts(difficulty))
     sampling = sampling_params()
     slices = chunk_slices(len(pool))
     headers = [expected_header(k, pool[s:e], starts, sampling) for k, (s, e) in enumerate(slices)]
@@ -105,9 +104,9 @@ def cmd_run(args):
         if load_chunk(screen_dir, k, headers[k]) is not None:
             continue
         if host is None:
-            from rl_strategy.evaluation import ModelHost
+            from rl_strategy.evaluation import HostPool
 
-            host = ModelHost(device=args.device)
+            host = HostPool(device=args.device, keep=2)
         s, e = slices[k]
         payload = screen_chunk(host, k, pool[s:e], starts, headers[k], device=args.device,
                                batch_prompts=args.batch_prompts)

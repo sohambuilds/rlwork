@@ -6,6 +6,9 @@ Warm starts (weakest mirrored mixture that passes every gate):
 Blended starts (weakest exact A/B weight-space blend inside the S window; after interpolate.py build):
     uv run python scripts/choose.py blend --difficulty L3
 
+Merged starts (re-gate the bf16 models written by merge_starts.py, after evaluate.py --starts):
+    uv run python scripts/choose.py merged --difficulty L3
+
 Launch gate (frozen boundary-filtered set, fresh samples from evaluate.py --tasks train_reward):
     uv run python scripts/choose.py launch --difficulty L3
 
@@ -198,12 +201,21 @@ def select_starts(difficulty, grid_dir):
 
 
 # ----------------------------------------------------------------------------------------
-def _checked_row(path, adapter, sha, rerun):
+def adapter_ident(path, sha, base=config.MODEL_ID):
+    return {"base": base, "base_sha256": None, "adapter": path, "adapter_sha256": sha}
+
+
+def _checked_row(path, ident, rerun):
+    """start_row of an evaluate.py output, refused unless it was computed for exactly `ident` (starts.identity)."""
+    from rl_strategy.starts import identity_matches
+
     if not os.path.exists(path):
         raise SystemExit(f"{path} missing: {rerun}")
     s = read_json(path)
-    if (s.get("adapter"), s.get("adapter_sha256")) != (adapter, sha):
-        raise SystemExit(f"{path} was computed for {s.get('adapter')}, not the current {adapter}: {rerun}")
+    if not identity_matches(s, ident):
+        what = ident["adapter"] or ident["base"]
+        raise SystemExit(f"{path} was computed for {s.get('adapter') or s.get('base')}, not the current {what}: "
+                         f"{rerun}")
     return start_row(s)
 
 
@@ -212,13 +224,15 @@ def select_blend(difficulty, blend_results, grid_dir):
 
     index = load_index(difficulty)
     rerun = "run evaluate.py --blend (README §2b)"
-    rows = {m["name"]: _checked_row(os.path.join(blend_results, f"{m['name']}.json"), m["path"], m["sha256"], rerun)
+    rows = {m["name"]: _checked_row(os.path.join(blend_results, f"{m['name']}.json"),
+                                    adapter_ident(m["path"], m["sha256"]), rerun)
             for m in index["models"]}
     # w = 1.00 is the source pair itself, already evaluated in the grid with the same tasks and seeds
     mix = index.get("mixture")
     for side in ("A", "B"):
         src = index["sources"][side]
-        rows[f"{side}{mix}"] = _checked_row(os.path.join(grid_dir, f"{side}{mix}.json"), src["path"], src["sha256"],
+        rows[f"{side}{mix}"] = _checked_row(os.path.join(grid_dir, f"{side}{mix}.json"),
+                                            adapter_ident(src["path"], src["sha256"]),
                                             "re-run the grid evaluation (README §2)")
     pairs = [(m["percent_A_source"], blend_name("A", m["percent_A_source"]), blend_name("B", m["percent_A_source"]))
              for m in index["models"] if m["name"].startswith("A")]
@@ -254,6 +268,7 @@ def select_blend(difficulty, blend_results, grid_dir):
 
     out = {
         "difficulty": difficulty, "sources": index["sources"], "mixture": mix,
+        "blend_results": blend_results.replace(os.sep, "/"), "grid_dir": grid_dir.replace(os.sep, "/"),
         "selected_w": chosen[0] / 100 if chosen else None,
         "A": None, "B": None, "rows": rows, "verdicts": verdicts,
         "gates": {"S_A": list(config.BLEND_S_A_RANGE), "S_B": list(config.BLEND_S_B_RANGE),
@@ -271,12 +286,60 @@ def select_blend(difficulty, blend_results, grid_dir):
     if chosen is None:
         print("NO blended pair is in the window. Do not force an intermediate start: read the states above "
               "(positional below a threshold, then committed?), and if so use the committed sources (w = 1.00) "
-              "with the narrowed question.")
+              "with the narrowed question: merge_starts.py --from grid (README §2c).")
         print(f"  written {path} (selected_w = null)")
         sys.exit(1)
     print(f"SELECTED weakest w in the window: {chosen[0] / 100:.2f}  ->  A = {out['A']['path']}, "
           f"B = {out['B']['path']}")
     print(f"  written {path}")
+    print("  next: merge_starts.py --from blend (README §2c)")
+
+
+# ----------------------------------------------------------------------------------------
+def gate_merged(difficulty, starts_results):
+    """Re-gate the merged bf16 starts with their own measurements (the saved checkpoint is the start policy), with the
+    gate the pair was chosen by: the blend window, or the grid floors for the committed w = 1.00 fallback."""
+    from rl_strategy.provenance import now_iso
+    from rl_strategy.starts import SIDES, load_rl_starts, record_gate, start_identity
+
+    rl = load_rl_starts(difficulty, require_gate=False)
+    rows, pre = {}, {}
+    for side in SIDES:
+        rows[side] = _checked_row(os.path.join(starts_results, f"{side}.json"), start_identity(rl, side),
+                                  "run evaluate.py --starts --tasks conflict agree logprob (README §2c)")
+        src = rl[side]["source_adapter"]
+        pre[side] = _checked_row(src["results"], adapter_ident(src["path"], src["sha256"], rl["base_model"]),
+                                 "the pre-merge evaluation of the chosen adapter is missing or stale")
+    print(f"merged starts: source {rl['source']}, w = {rl['w']:.2f}, {rl['dtype']}")
+    print(f"question: {rl['question']}\n")
+    print(f"{'':<10}" + ROW_HEADER)
+    for side in SIDES:
+        print(f"{'pre-merge':<10}" + row_line(rl[side]["source_adapter"]["name"], pre[side]))
+        print(f"{'merged':<10}" + row_line(side, rows[side]))
+    print()
+    for side in SIDES:
+        f = rl[side]["fidelity"]
+        drift = [f"{k} {rows[side][k] - pre[side][k]:+.3f}" for k in ("S", "P_pos", "acc", "margin")
+                 if rows[side][k] is not None and pre[side][k] is not None]
+        print(f"{side}: change from the merge: {', '.join(drift)}   (bf16 weights carry the update with relative "
+              f"error {f['relative_error']:.1e}; {f['update_lost_fraction']:.1%} of updated entries unchanged)")
+
+    gates = "blend window" if rl["source"] == "blend" else "grid floors"
+    fails, notes = (blend_checks if rl["source"] == "blend" else gate_pair)(rows["A"], rows["B"])
+    delta = None if rows["A"]["S"] is None or rows["B"]["S"] is None else rows["A"]["S"] - rows["B"]["S"]
+    record_gate(difficulty, {
+        "passed": not fails, "fails": fails, "notes": notes, "gates": gates, "rows": rows, "pre_merge_rows": pre,
+        "delta_0": delta, "identity": {side: rl[side]["weights_sha256"] for side in SIDES},
+        "results": {side: os.path.join(starts_results, f"{side}.json").replace(os.sep, "/") for side in SIDES},
+        "gated": now_iso(),
+    })
+    print(f"\ngates ({gates}): " + ("PASS" if not fails else "FAIL: " + "; ".join(fails))
+          + ("" if not notes else "   (" + "; ".join(notes) + ")"))
+    print(f"  recorded in results/{difficulty}/rl_starts.json")
+    if fails:
+        print("The merged starts are the experimental starting policies; do not screen or train from them. "
+              "Report the table above.")
+        sys.exit(1)
 
 
 # ----------------------------------------------------------------------------------------
@@ -306,8 +369,10 @@ def launch_gate(difficulty, confirm_dir):
     from rl_strategy.data import FILTERED_FILE
     from rl_strategy.provenance import sha256_file
 
+    from rl_strategy.starts import identity_matches, load_rl_starts, start_identity
+
     filtered = os.path.join("data", difficulty, FILTERED_FILE)
-    sel = read_json(os.path.join("results", difficulty, "selected_starts.json"))
+    rl = load_rl_starts(difficulty)
     current = sha256_file(filtered)
     outs = {}
     for side in ("A", "B"):
@@ -315,8 +380,8 @@ def launch_gate(difficulty, confirm_dir):
         if not os.path.exists(path):
             raise SystemExit(f"{path} missing: run evaluate.py --starts --tasks train_reward first")
         s = read_json(path)
-        if s.get("adapter") != sel[f"{side}_START"]:
-            raise SystemExit(f"{path} is for {s.get('adapter')}, not the selected {side} start")
+        if not identity_matches(s, start_identity(rl, side)):
+            raise SystemExit(f"{path} is for {s.get('adapter') or s.get('base')}, not the merged {side} start")
         if (s.get("data_sha256") or {}).get(FILTERED_FILE) != current:
             raise SystemExit(f"{path} was not computed on the current {filtered}")
         if s["settings"].get("train_reward_samples", 0) < 2 * config.NUM_GENERATIONS:
@@ -334,6 +399,7 @@ def launch_gate(difficulty, confirm_dir):
     write_json(os.path.join("results", difficulty, "launch_gate.json"), {
         "difficulty": difficulty, "passed": not fails, "fails": fails, "starts": rows, "reward_gap": gap,
         "filtered_sha256": current, "group_size": config.NUM_GENERATIONS,
+        "start_identity": {side: rl[side]["weights_sha256"] for side in ("A", "B")},
         "thresholds": {"reward_range": list(config.REWARD_RANGE),
                        "max_zero_std_fraction": config.MAX_ZERO_STD_FRACTION,
                        "max_start_reward_gap": config.MAX_START_REWARD_GAP, "min_parse_rate": config.MIN_PARSE_RATE},
@@ -362,6 +428,9 @@ def main():
     p4.add_argument("--difficulty", choices=list(config.DIFFICULTIES), required=True)
     p4.add_argument("--blend-results", help="default results/<d>/blend")
     p4.add_argument("--grid-dir", help="default results/<d>/sft_grid (for w = 1.00)")
+    p5 = sub.add_parser("merged")
+    p5.add_argument("--difficulty", choices=list(config.DIFFICULTIES), required=True)
+    p5.add_argument("--starts-results", help="default results/<d>/starts (evaluate.py --starts)")
     args = parser.parse_args()
     if args.cmd == "difficulty":
         select_difficulty(args.results, args.group_size)
@@ -370,6 +439,8 @@ def main():
     elif args.cmd == "blend":
         select_blend(args.difficulty, args.blend_results or os.path.join("results", args.difficulty, "blend"),
                      args.grid_dir or os.path.join("results", args.difficulty, "sft_grid"))
+    elif args.cmd == "merged":
+        gate_merged(args.difficulty, args.starts_results or os.path.join("results", args.difficulty, "starts"))
     else:
         launch_gate(args.difficulty, args.confirm_dir or os.path.join("results", args.difficulty, "confirm"))
 

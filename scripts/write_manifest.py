@@ -2,9 +2,10 @@
 
     uv run python scripts/write_manifest.py --difficulty L3
 
-Reads results/<d>/selected_starts.json, the screening selection and the launch gate; refuses a dirty git
-tree (tracked files) or a launch gate that did not pass on the current filtered set; records data hashes,
-uv.lock hash, package versions, GPU inventory and the frozen config.
+Reads the gated merged starts (results/<d>/rl_starts.json), the screening selection and the launch gate; refuses a
+dirty git tree (tracked files), start weights or LoRA init that changed since they were gated, or a launch gate that
+did not pass on the current filtered set; records the start choice (grid, blend), data hashes, uv.lock hash, package
+versions, GPU inventory and the frozen config. Re-hashing the two start models takes about a minute.
 """
 
 import argparse
@@ -23,6 +24,7 @@ from rl_strategy.provenance import (
     sha256_file,
     write_json,
 )
+from rl_strategy.starts import SIDES, hash_weights, load_rl_starts
 
 
 def main():
@@ -36,7 +38,17 @@ def main():
         print("Tracked files have uncommitted changes. Commit (or pull the frozen commit) first.")
         sys.exit(1)
 
-    sel = read_json(os.path.join("results", args.difficulty, "selected_starts.json"))
+    rl = load_rl_starts(args.difficulty)
+    for side in SIDES:
+        if hash_weights(rl[side]["model"])[1] != rl[side]["weights_sha256"]:
+            print(f"{rl[side]['model']} changed since it was merged and gated; do not run RL.")
+            sys.exit(1)
+    if sha256_file(os.path.join(rl["lora_init"]["path"], "adapter_model.safetensors")) != rl["lora_init"]["sha256"]:
+        print(f"{rl['lora_init']['path']} changed since it was created; do not run RL.")
+        sys.exit(1)
+    results = os.path.join("results", args.difficulty)
+    choices = {name: read_json(os.path.join(results, f"{name}.json"))
+               for name in ("selected_starts", "blend_choice") if os.path.exists(os.path.join(results, f"{name}.json"))}
     data_dir = os.path.join("data", args.difficulty)
     if not read_json(os.path.join(data_dir, "data_meta.json")).get("tokenizer_checked"):
         print("data was generated with --skip-token-check; regenerate it with the tokenizer check first.")
@@ -53,6 +65,13 @@ def main():
         print("the launch gate did not pass on the current filtered set; do not run RL.")
         sys.exit(1)
     selection = read_json(os.path.join("results", args.difficulty, "screen", "selection.json"))
+    gated = {side: rl[side]["weights_sha256"] for side in SIDES}
+    if {side: selection["starts"][side]["sha256"] for side in SIDES} != gated:
+        print("the filtered set was screened under other starts than the gated merged starts; do not run RL.")
+        sys.exit(1)
+    if gate.get("start_identity") != gated:
+        print("the launch gate was computed for other starts than the gated merged starts; do not run RL.")
+        sys.exit(1)
     try:
         smi = subprocess.run(["nvidia-smi"], capture_output=True, text=True, check=True).stdout
     except (OSError, subprocess.CalledProcessError):
@@ -63,10 +82,13 @@ def main():
         "model": config.MODEL_ID,
         "seed": config.SEED,
         "difficulty": args.difficulty,
-        "mixture": sel["mixture"],
-        "A_START": sel["A_START"],
-        "B_START": sel["B_START"],
-        "start_metrics": {"A": sel["A"], "B": sel["B"], "delta_0": sel["delta_0"]},
+        "question": rl["question"],
+        "starts": rl,
+        "start_choice": {
+            "grid": {k: v for k, v in choices.get("selected_starts", {}).items() if k != "notes"},
+            "blend": ({k: choices["blend_choice"][k] for k in ("selected_w", "A", "B", "verdicts", "gates")}
+                      if "blend_choice" in choices else None),
+        },
         "screening": {k: selection[k] for k in ("rule", "starts", "chunks_used", "stats", "sha256")},
         "launch_gate": gate,
         "git": git,
@@ -80,7 +102,9 @@ def main():
     write_json(path, manifest)
     print(f"wrote {path}")
     print(f"  commit {git['commit']} dirty={git['dirty']}")
-    print(f"  A_START={sel['A_START']}  B_START={sel['B_START']}  mixture={sel['mixture']}")
+    print(f"  starts {rl['A']['model']} / {rl['B']['model']} (source {rl['source']}, w = {rl['w']:.2f}), "
+          f"LoRA init {rl['lora_init']['path']}")
+    print(f"  question: {rl['question']}")
     print(f"  {FILTERED_FILE} sha256 {data_hashes.get(FILTERED_FILE)}")
 
 
