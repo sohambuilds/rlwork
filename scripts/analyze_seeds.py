@@ -10,11 +10,13 @@ Inputs   results/<d>/runs/grpo_{A,B}_r<s>/step_*.json   (evaluate.py --tasks log
          runs/<d>/grpo_{A,B}_r<s>/trainer_state.json     (training logs: zero-variance group fraction)
 Outputs  plots/<d>/seeds_divergence.png, results/<d>/rollout_analysis.json
 
-For rollout seed s:  D_s(t) = amp_m(GRPO s, t) - amp_m(SFT control, t),  amp_m(t) = Delta_m(t) - Delta_m(0),
-Delta_m = m_A - m_B (teacher-forced log-prob margin).
-  PRIMARY    L_s = trapezoid time-average of D_s over config.ROLLOUT_LATE
-  DECISION   the late divergence replicates iff L_s > 0 for all config.N_ROLLOUT_SEEDS seeds (one-sided sign test,
-             p = 0.5^N)
+For rollout seed s:  D_s(t) = amp_m(GRPO s, t) - amp_m(SFT control, t),  Delta_m = m_A - m_B (teacher-forced log-prob
+margin), each run's amplification relative to its own step 0: amp_m(t) = Delta_m(t) - Delta_m(0).
+  PRIMARY    L_s = (1/80) * integral of D_s(t) dt over 40 <= optimizer_step <= 120 (config.ROLLOUT_LATE): the
+             normalised trapezoidal AUC over the saved checkpoints, so every unit of training time weighs the same
+  CRITERION  the direction replicates iff L_s > 0 for all config.N_ROLLOUT_SEEDS independently sampled rollout seeds;
+             under a symmetric independent-sign null that is a one-sided sign-test probability of 0.5^N (1/32). No
+             magnitude threshold: L_1..L_N are reported with their mean, median, min and max
   secondary  time-averages of D_s over config.ROLLOUT_EARLY and the whole run; OLS slope of D_s over the late
              checkpoints; per start, the late time-average of the change of the start's own margin (m_A, -m_B),
              GRPO s minus SFT; mean GRPO-SFT amplification at matched agree accuracy and at matched LoRA displacement
@@ -24,6 +26,7 @@ The main GRPO runs generated the hypothesis: their values are printed for refere
 import argparse
 import os
 import sys
+from statistics import median
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -248,15 +251,21 @@ def main():
     positive = sum(v is not None and v > 0 for v in lates)
     complete = len(results) == n_all
     replicated = complete and positive == n_all
-    print(f"\nPRIMARY: L_s > 0 for {positive} of {len(results)} seed(s)"
-          + (f" (of {n_all} pre-specified)" if not complete else "")
-          + f"; mean L_s {sum(lates) / len(lates):+.3f}, range [{min(lates):+.3f}, {max(lates):+.3f}]")
+    summary = {"L": {name: r["late"] for name, r in results.items()}, "mean": sum(lates) / len(lates),
+               "median": median(lates), "min": min(lates), "max": max(lates)}
+    print(f"\nPRIMARY L_s = (1/{hi - lo}) x trapezoidal AUC of D_s over {lo} <= step <= {hi} [nats]: "
+          + "  ".join(f"{name} {fmt(v)}" for name, v in summary["L"].items()))
+    print(f"  mean {fmt(summary['mean'])}  median {fmt(summary['median'])}  min {fmt(summary['min'])}  "
+          f"max {fmt(summary['max'])};  L_s > 0 for {positive} of {len(results)} seed(s)"
+          + (f" ({n_all} pre-specified)" if not complete else ""))
     if not complete:
         decision = f"INCOMPLETE ({len(results)} of {n_all} seeds): no decision"
     elif replicated:
-        decision = f"REPLICATED: L_s > 0 for all {n_all} seeds (one-sided sign test p = {0.5 ** n_all:.3f})"
+        decision = (f"REPLICATED (direction): L_s > 0 for all {n_all} independently sampled GRPO rollout seeds; under "
+                    f"a symmetric independent-sign null, a one-sided sign-test probability of {0.5 ** n_all:.5f} "
+                    f"(1/{2 ** n_all}). Magnitude: see the L_s summary above")
     else:
-        decision = f"NOT REPLICATED: L_s > 0 for {positive} of {n_all} seeds (the rule needs all {n_all})"
+        decision = f"NOT REPLICATED: L_s > 0 for {positive} of {n_all} seeds (the criterion needs all {n_all})"
     print(f"DECISION: {decision}")
 
     zero_std = {name: train_log(os.path.join("runs", d, rollout_seed_run("A", r["rollout_seed"])))
@@ -274,7 +283,7 @@ def main():
     write_json(os.path.join(results_dir, "rollout_analysis.json"), {
         "difficulty": d, "late_window": [lo, hi], "early_window": list(config.ROLLOUT_EARLY),
         "n_seeds_prespecified": n_all, "complete": complete, "decision": decision,
-        "positive": positive, "seeds": {k: jsonable(v) for k, v in results.items()},
+        "positive": positive, "primary_summary": summary, "seeds": {k: jsonable(v) for k, v in results.items()},
         "main_run_not_counted": jsonable(main_stats), "sft_amplification": {str(t): v for t, v in sft_amp.items()},
         "warnings": warnings,
     })

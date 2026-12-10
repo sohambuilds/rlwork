@@ -561,12 +561,23 @@ it. For seed s:
 
     D_s(t) = amp_m(GRPO s, t) − amp_m(SFT, t),   amp_m(t) = Δm(t) − Δm(0),   Δm = m_A − m_B
 
-* **Primary**: L_s = trapezoid time-average of D_s over steps `ROLLOUT_LATE = (40, 120)`.
-* **Decision**: the late GRPO > SFT divergence replicates iff L_s > 0 for all 5 seeds (one-sided sign test, p = 1/32).
+Each run's amplification is taken from its **own** step 0, even though the step-0 models are identical. That keeps the
+statistic robust to tiny serialisation or evaluation differences.
+
+* **Primary**: L_s = (1/80) ∫ D_s(t) dt over **40 ≤ optimizer step ≤ 120** (`ROLLOUT_LATE`; literally those steps,
+  not "the last N checkpoints"). This is the normalised trapezoidal AUC over the saved checkpoints in the window.
+  Checkpoints are every 5 steps to 60 and every 10 after; the trapezoid gives every unit of training time equal weight,
+  so the dense 40–60 stretch is not over-weighted.
+* **Replication criterion (direction)**: L_s > 0 for all five independently sampled GRPO rollout seeds. Under a
+  symmetric independent-sign null this corresponds to a one-sided sign-test probability of 1/32. That null is
+  idealised: the five runs share the starts, the data and the SFT reference.
+* **No magnitude threshold.** L_1…L_5 are reported with their mean, median, min and max. All five at +0.01 nats would
+  mean the direction replicated but the effect is negligible.
 * **Secondary**: time-averages over `ROLLOUT_EARLY = (0, 20)` (expected ≈ 0) and over the whole run; the OLS slope of
   D_s over the late checkpoints; per start, the late time-average of the change of its own margin, GRPO − SFT; mean
   GRPO − SFT at matched agree accuracy and at matched LoRA displacement.
-* The main GRPO runs generated the hypothesis. They are printed for reference and not counted (their L is +3.97).
+* The main GRPO runs motivated this phase. They are printed for reference and not counted (their L is +3.97).
+* If all five L_s are positive with a non-trivial magnitude, go straight to the masked-SFT control (9.3).
 
 ```bash
 uv run python scripts/write_manifest.py --difficulty L3 --phase rollout
@@ -667,6 +678,6 @@ uv run pytest -q -m network                   # real Qwen tokenizer + tiny-model
 | analysis from step 10, checkpoints every 10 | step 0 + checkpoints every 5 steps through 60, then every 10; the pre-specified primary comparison is GRPO − SFT amplification at matched unfiltered agree accuracy; step views descriptive | the calibration showed the fast change in the first ~60 steps; matching needs dense checkpoints; fixed before seeing trajectories |
 | (none) | `verify_runs.py`: same fresh LoRA, fresh optimiser and the same 12 logged prompt ids at every step in all four runs, before evaluation | "same dataset and order" is not proof that the trainers fed the same prompts at each step |
 | (none) | margin decomposition against random same-length wrong answers (§9.1) | tells strategy-specific suppression of the alternative from generic sharpening |
-| one seed per run | 5 GRPO rollout seeds against the deterministic SFT control; primary = late (steps 40–120) time-average of GRPO − SFT amplification, all 5 positive (§9.2) | the GRPO > SFT result came from stochastic rollouts; the matched-accuracy mean rested on one level once accuracy plateaued |
+| one seed per run | 5 GRPO rollout seeds against the deterministic SFT control; primary = normalised trapezoidal AUC of GRPO − SFT amplification over steps 40–120, all 5 positive (§9.2) | the GRPO > SFT result came from stochastic rollouts; the matched-accuracy mean rested on one level once accuracy plateaued |
 | conda | uv + `uv.lock` | locked, reproducible on server and locally |
 | `gradient_checkpointing` (TRL default on) | `activation_checkpointing=False` (transformers ≥ 5.23 name) | short sequences; plenty of memory |

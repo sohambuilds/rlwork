@@ -41,11 +41,14 @@ from rl_strategy.starts import SIDES, hash_weights, load_rl_starts
 
 
 ROLLOUT_RULE = (
-    "D_s(t) = amp_m(GRPO rollout seed s, t) - amp_m(main SFT control, t), amp_m = Delta_m(t) - Delta_m(0), "
-    "Delta_m = m_A - m_B. PRIMARY: L_s = trapezoid time-average of D_s over steps ROLLOUT_LATE. The late GRPO > SFT "
-    "divergence replicates iff L_s > 0 for all N_ROLLOUT_SEEDS seeds (one-sided sign test). Secondary: time-averages "
-    "over ROLLOUT_EARLY and the whole run, the OLS slope of D_s over the late checkpoints, per-start entrenchment, "
-    "matched-accuracy and matched-displacement differences. The main GRPO runs are reported, not counted."
+    "D_s(t) = amp_m(GRPO rollout seed s, t) - amp_m(main SFT control, t), Delta_m = m_A - m_B, each run's "
+    "amplification relative to its own step 0: amp_m(t) = Delta_m(t) - Delta_m(0). PRIMARY: L_s = (1/80) * integral "
+    "of D_s(t) dt over 40 <= optimizer_step <= 120, the normalised trapezoidal AUC over the saved checkpoints in that "
+    "window. Replication criterion (direction): L_s > 0 for all N_ROLLOUT_SEEDS independently sampled GRPO rollout "
+    "seeds; under a symmetric independent-sign null this corresponds to a one-sided sign-test probability of 1/32. No "
+    "magnitude threshold; L_1..L_5 reported with mean, median, min, max. Secondary: time-averages over ROLLOUT_EARLY "
+    "and the whole run, the OLS slope of D_s over the late checkpoints, per-start entrenchment, matched-accuracy and "
+    "matched-displacement differences. The main GRPO runs motivated this phase: reported, not counted."
 )
 
 

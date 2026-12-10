@@ -287,8 +287,9 @@ def matched_difference(path_a: tuple[list, list], path_b: tuple[list, list], n_l
 
 
 def time_average(steps: list[float], values: list[float], lo: float, hi: float) -> float | None:
-    """Trapezoid time-average of a trajectory over [lo, hi] (README section 9): the area under the piecewise-linear
-    path through the checkpoints divided by hi - lo. Steps ascending; None if [lo, hi] is not covered."""
+    """Normalised trapezoidal AUC of a trajectory over lo <= step <= hi (README section 9): the area under the
+    piecewise-linear path through the checkpoints divided by hi - lo, so every unit of training time weighs the same
+    however densely it was checkpointed. Steps ascending; None if [lo, hi] is not covered."""
     if hi <= lo or not steps or steps[0] > lo or steps[-1] < hi:
         return None
     xs = [lo] + [s for s in steps if lo < s < hi] + [hi]

@@ -182,10 +182,17 @@ MATCHED_ACC_LEVELS = 10
 # seed differs (GRPOConfig.seed; the LoRA init is loaded from disk and the prompt order is unshuffled). The main SFT
 # controls are the deterministic reference (fixed order, no dropout). The main GRPO runs generated the hypothesis and
 # are reported alongside, not counted in the confirmation.
-# For rollout seed s:  D_s(t) = amp_m(GRPO, s, t) - amp_m(SFT, t), amp_m = Delta_m(t) - Delta_m(0), Delta_m = m_A - m_B.
-#   PRIMARY      L_s = time average of D_s over steps ROLLOUT_LATE (trapezoid over the checkpoints)
-#   decision     the late GRPO > SFT divergence replicates iff L_s > 0 for every one of the N_ROLLOUT_SEEDS seeds
-#                (one-sided sign test, p = 1/32 for 5 of 5)
+# For rollout seed s:  D_s(t) = amp_m(GRPO, s, t) - amp_m(SFT, t), Delta_m = m_A - m_B, and each run's amplification is
+# relative to its OWN step 0: amp_m(t) = Delta_m(t) - Delta_m(0) (robust to tiny serialisation / evaluation differences
+# between identical step-0 models).
+#   PRIMARY      L_s = (1/80) * integral over 40 <= optimizer_step <= 120 of D_s(t) dt: the normalised trapezoidal AUC
+#                over the saved checkpoints in that window (literally steps 40..120, not "the last N checkpoints").
+#                Checkpoints are every 5 steps to 60 and every 10 after; the trapezoid gives every unit of training
+#                time equal weight, so the dense 40-60 stretch is not over-weighted.
+#   criterion    replication (direction): L_s > 0 for all N_ROLLOUT_SEEDS independently sampled GRPO rollout seeds.
+#                Under a symmetric independent-sign null this corresponds to a one-sided sign-test probability of
+#                0.5^5 = 1/32. That null is idealised: the seeds share the starts, the data and the SFT reference.
+#                No magnitude threshold: L_1..L_5 are reported with their mean, median, min and max.
 #   secondary    time average over ROLLOUT_EARLY (expected ~0) and over the whole run; OLS slope of D_s over the
 #                late checkpoints; per-start entrenchment; matched-accuracy and matched-displacement differences
 # --------------------------------------------------------------------------------------

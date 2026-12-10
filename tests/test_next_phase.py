@@ -65,6 +65,19 @@ def test_time_average_and_slope():
     assert ols_slope([40, 60, 80], [1.0, 2.0, 3.0]) == pytest.approx(0.05) and ols_slope([1], [1]) is None
 
 
+def test_primary_auc_weights_training_time_not_checkpoints():
+    """The real schedule is dense (every 5) to 60 and sparse (every 10) after: D = 1 through step 60 and 0 from 70 must
+    give (20 + 10/2) / 80, not the checkpoint mean 5/11; and the window is literally steps 40..120."""
+    lo, hi = config.ROLLOUT_LATE
+    assert (lo, hi) == (40, 120)
+    window = [t for t in STEPS if lo <= t <= hi]
+    D = [1.0 if t <= 60 else 0.0 for t in window]
+    assert time_average(window, D, lo, hi) == pytest.approx(25 / 80)
+    assert len(window) == 11 and sum(D) / len(D) == pytest.approx(5 / 11)  # what a plain checkpoint mean gives
+    full = [1.0 if t <= 60 else 0.0 for t in STEPS]
+    assert time_average(STEPS, full, lo, hi) == pytest.approx(25 / 80)  # earlier checkpoints play no part
+
+
 # ---------------------------------------------------------------------------------------- evaluate.py merge
 def test_new_tasks_merge_into_an_existing_evaluation(tmp_path):
     ev = _module("evaluate")
@@ -234,8 +247,31 @@ def test_analyze_seeds_replicated(tmp_path, monkeypatch, capsys):
         assert r["matched_accuracy"] == pytest.approx(cs) and r["seed"] == config.ROLLOUT_SEED_BASE + s
     # main GRPO run (amplification 4f vs SFT 2f): reported, not counted
     assert out["main_run_not_counted"]["late"] == pytest.approx(4 / 3)
-    assert out["complete"] and out["decision"].startswith("REPLICATED")
-    assert "DECISION: REPLICATED" in capsys.readouterr().out
+    assert out["complete"] and out["decision"].startswith("REPLICATED (direction)")
+    summary = out["primary_summary"]
+    assert summary["median"] == pytest.approx(4 * 0.3 / 3) and summary["mean"] == pytest.approx(4 * 0.3 / 3)
+    assert summary["min"] == pytest.approx(4 * 0.1 / 3) and summary["max"] == pytest.approx(4 * 0.5 / 3)
+    printed = capsys.readouterr().out
+    assert "DECISION: REPLICATED (direction)" in printed and "symmetric independent-sign null" in printed
+    assert "median" in printed
+
+
+def test_amplification_is_from_each_runs_own_step0(tmp_path, monkeypatch):
+    """A seed whose step-0 margins differ slightly from the SFT control's (same model, re-serialised) is measured from
+    its own step 0, so the offset does not leak into D_s."""
+    c = {s: 0.1 for s in range(1, config.N_ROLLOUT_SEEDS + 1)}
+    _seed_world(str(tmp_path), c)
+    for start, shift in (("A", 0.0004), ("B", -0.0004)):  # below the step-0 warning tolerance
+        run = tmp_path / "results" / D / "runs" / f"grpo_{start}_r1"
+        for t in STEPS:
+            p = run / f"step_{t}.json"
+            s = json.load(open(p))
+            s["tasks"]["logprob"]["conflict"]["mean_margin_total"] += shift
+            p.write_text(json.dumps(s))
+    monkeypatch.chdir(tmp_path)
+    _run("analyze_seeds.py")
+    out = json.load(open(tmp_path / "results" / D / "rollout_analysis.json"))
+    assert out["seeds"]["r1"]["late"] == pytest.approx(out["seeds"]["r2"]["late"], abs=1e-12)
     assert os.path.getsize(tmp_path / "plots" / D / "seeds_divergence.png") > 10_000
 
 
