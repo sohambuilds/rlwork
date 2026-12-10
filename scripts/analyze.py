@@ -55,13 +55,23 @@ EVAL_FILES = ("conflict_eval.jsonl", "agree_eval.jsonl", FILTERED_FILE)  # must 
 COLOR = {"A": "#257de0", "B": "#f47230"}
 INK, INK2, GRID, AXIS = "#191919", "#666666", "#e7e7e7", "#c2c2c2"
 DASH = {"grpo": "-", "sftctl": (0, (4, 2)), "sftlr": (0, (1, 1.5))}
+MARKER = {"grpo": "o", "sftctl": "o", "sftlr": "^"}
+HOLLOW = {"grpo": False, "sftctl": True, "sftlr": True}  # SFT markers open, so the methods differ where points crowd
 METHOD_LABEL = {"grpo": "GRPO", "sftctl": "SFT control", "sftlr": "SFT at GRPO's LR"}
+
+
+def method_style(method, color, markersize=5):
+    return dict(color=color, linestyle=DASH[method], marker=MARKER[method], markersize=markersize,
+                markeredgecolor=color, markeredgewidth=1.2, markerfacecolor="white" if HOLLOW[method] else color)
+
+
 METHODS = ("grpo", "sftctl", "sftlr")
 RUNS = [(m, s) for m in METHODS for s in ("A", "B")]
 
 
 def run_name(method, start):
     return f"sftctl_lrmatched_{start}" if method == "sftlr" else f"{method}_{start}"
+
 
 plt.rcParams.update({
     "font.family": "sans-serif",
@@ -87,21 +97,23 @@ plt.rcParams.update({
 
 
 # ----------------------------------------------------------------------------------------
-def load_trajectory(difficulty, run, frozen_data):
-    """{step: readouts}; every evaluation must have read the frozen data files (manifest data hashes)."""
+def load_trajectory(difficulty, run, frozen_data, required=EVAL_FILES):
+    """{step: readouts}; every evaluation must have read the `required` frozen data files (manifest data hashes),
+    and any other data file it recorded must be the frozen one too."""
     out = {}
     for path in glob.glob(os.path.join("results", difficulty, "runs", run, "step_*.json")):
         if not re.fullmatch(r"step_\d+\.json", os.path.basename(path)):
             continue
         s = read_json(path)
         used = s.get("data_sha256") or {}
-        stale = [f for f in EVAL_FILES if used.get(f) != frozen_data.get(f)]
+        stale = [f for f in sorted(set(required) | (set(used) & set(EVAL_FILES)))
+                 if used.get(f) != frozen_data.get(f)]
         if stale:
             raise SystemExit(f"{path} was not evaluated on the frozen {stale} (results/{difficulty}/manifest.json); "
-                             "re-evaluate with evaluate.py --tasks conflict agree logprob train_reward drift")
+                             "re-evaluate it (README sections 7 and 9 give the tasks)")
         t = s["tasks"]
         c, a = t.get("conflict", {}), t.get("agree", {})
-        lp = t.get("logprob", {})
+        lp, dis = t.get("logprob", {}), t.get("distractor", {})
         out[s["step"]] = {
             "S": c.get("S"), "P_pos": c.get("P_pos"), "r_kf": c.get("r_kite_first"),
             "r_lf": c.get("r_lamp_first"), "first_rate": c.get("first_rate"),
@@ -114,6 +126,8 @@ def load_trajectory(difficulty, run, frozen_data):
             "zero_std": t.get("train_reward", {}).get("zero_std_by_group_size", {}).get(str(config.NUM_GENERATIONS)),
             "kl": t.get("drift", {}).get("mean_kl"),
             "disp": (s.get("displacement") or {}).get("effective_fro"),
+            "lp_kite": dis.get("mean_lp_kite"), "lp_lamp": dis.get("mean_lp_lamp"),
+            "lp_random": dis.get("mean_lp_random"), "distractor_equal_length": dis.get("equal_length_fraction"),
         }
     return dict(sorted(out.items()))
 
@@ -192,7 +206,7 @@ def fig_strategy(trajs, key, ylabel, title, path):
         if not tr:
             continue
         xs, ys = series(tr, key)
-        ax.plot(xs, ys, color=COLOR[start], linestyle=DASH[method], marker="o", path_effects=RING)
+        ax.plot(xs, ys, **method_style(method, COLOR[start]), path_effects=RING)
         if xs:
             labels.append((xs[-1], ys[-1], f"{start}-start · {METHOD_LABEL[method]}"))
     if key != "S":
@@ -209,34 +223,42 @@ def fig_strategy(trajs, key, ylabel, title, path):
 
 
 def fig_gap(gaps, x_key, xlabel, title, path):
-    """Two panels: Δm (primary) and ΔS (secondary) against x_key."""
-    fig, axes = plt.subplots(1, 2, figsize=(11.5, 4.0))
+    """Two panels: Δm (primary) and ΔS (secondary) against x_key. ΔS keeps its full [0, 1] (or [-1, 1]) scale, so
+    sampling noise in a saturated S is not drawn as a trend."""
+    fig, axes = plt.subplots(1, 2, figsize=(12.5, 4.3))
+    present = []
     for ax, (key, short, _) in zip(axes, READOUTS):
         rows_by_method = gaps.get(key, {})
         if "grpo" in rows_by_method:
             delta0 = rows_by_method["grpo"][0]["delta"]
             ax.axhline(delta0, color=AXIS, linewidth=1, linestyle=":")
-            ax.annotate("initial gap Δ₀", (1.0, delta0), xytext=(0, 4), textcoords="offset points",
-                        xycoords=("axes fraction", "data"), color=INK2, fontsize=8, ha="right", va="bottom")
-        labels = []
+            ax.annotate("initial gap Δ₀", (1.0, delta0), xytext=(-2, -4), textcoords="offset points",
+                        xycoords=("axes fraction", "data"), color=INK2, fontsize=8, ha="right", va="top")
+        labels, lowest = [], 0.0
         for method, rows in rows_by_method.items():
             pts = [(r[x_key], r["delta"], r["step"]) for r in rows if r.get(x_key) is not None]
             if not pts:
                 continue
             xs, ys, steps = zip(*pts)
-            ax.plot(xs, ys, color=INK, linestyle=DASH[method], marker="o", path_effects=RING)
-            labels.append((xs[-1], ys[-1], METHOD_LABEL[method]))
-            if x_key != "step":
-                ax.annotate(f"t={steps[-1]}", (xs[-1], ys[-1]), xytext=(0, -12), textcoords="offset points",
-                            color=INK2, fontsize=7, ha="center")
-        ax.margins(x=0.05, y=0.12)
-        ax.autoscale_view()
-        place_end_labels(ax, labels, at_point=(x_key != "step"))
+            ax.plot(xs, ys, **method_style(method, INK, markersize=4.5), path_effects=RING)
+            labels.append((xs[-1], ys[-1], METHOD_LABEL[method] + ("" if x_key == "step" else f" (t={steps[-1]})")))
+            lowest = min(lowest, *ys)
+            if method not in present:
+                present.append(method)
+        ax.margins(x=0.04)
+        if key == "S":
+            ax.set_ylim(-1.05 if lowest < 0 else -0.05, 1.05)
+        else:
+            ax.margins(y=0.12)
+            ax.autoscale_view()
+        place_end_labels(ax, labels)
         ax.set_xlabel(xlabel)
         ax.set_ylabel(f"Δ{short} = {short}_A − {short}_B")
         ax.set_title(("primary: " if key == READOUTS[0][0] else "secondary: ") + f"Δ{short}", loc="left")
+    handles = [plt.Line2D([], [], **method_style(m, INK, markersize=4.5), label=METHOD_LABEL[m]) for m in present]
+    fig.legend(handles=handles, loc="upper right", ncol=len(handles), labelcolor=INK2, bbox_to_anchor=(0.99, 1.0))
     fig.suptitle(title, x=0.01, ha="left", color=INK, fontsize=10)
-    fig.tight_layout(rect=(0, 0, 0.93, 0.93))
+    fig.subplots_adjust(left=0.06, right=0.86, bottom=0.14, top=0.83, wspace=0.42)
     fig.savefig(path)
     plt.close(fig)
 
@@ -299,8 +321,7 @@ def fig_diagnostics(trajs, logs, path):
                 tr = trajs.get((method, start))
                 if tr:
                     xs, ys = series(tr, key)
-                    ax.plot(xs, ys, color=COLOR[start], linestyle=DASH[method], marker="o", markersize=3,
-                            path_effects=RING)
+                    ax.plot(xs, ys, **method_style(method, COLOR[start], markersize=3), path_effects=RING)
             if key == "margin":
                 ax.axhline(0.0, color=AXIS, linewidth=1)
         if key in RATE_PANELS:
@@ -309,7 +330,7 @@ def fig_diagnostics(trajs, logs, path):
     handles = [
         plt.Line2D([], [], color=COLOR["A"], label="A-start"),
         plt.Line2D([], [], color=COLOR["B"], label="B-start"),
-    ] + [plt.Line2D([], [], color=INK, linestyle=DASH[m], label=METHOD_LABEL[m])
+    ] + [plt.Line2D([], [], **method_style(m, INK, markersize=3), label=METHOD_LABEL[m])
          for m in METHODS if any(method == m for method, _ in trajs)]
     fig.legend(handles=handles, loc="upper left", ncol=len(handles), bbox_to_anchor=(0.01, 1.0), labelcolor=INK2)
     fig.tight_layout(rect=(0, 0, 1, 0.94))

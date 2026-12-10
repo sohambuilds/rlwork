@@ -177,6 +177,29 @@ LR_CAL_MAX_ACC_DROP = 0.02
 MATCHED_ACC_LEVELS = 10
 
 # --------------------------------------------------------------------------------------
+# Replication phase A: GRPO rollout seeds (README section 9; advisor 2026-12-10; fixed before any seed run).
+# Same merged starts, same fresh LoRA file, same prompts/order/LR/steps as the main GRPO runs; only the rollout sampling
+# seed differs (GRPOConfig.seed; the LoRA init is loaded from disk and the prompt order is unshuffled). The main SFT
+# controls are the deterministic reference (fixed order, no dropout). The main GRPO runs generated the hypothesis and
+# are reported alongside, not counted in the confirmation.
+# For rollout seed s:  D_s(t) = amp_m(GRPO, s, t) - amp_m(SFT, t), amp_m = Delta_m(t) - Delta_m(0), Delta_m = m_A - m_B.
+#   PRIMARY      L_s = time average of D_s over steps ROLLOUT_LATE (trapezoid over the checkpoints)
+#   decision     the late GRPO > SFT divergence replicates iff L_s > 0 for every one of the N_ROLLOUT_SEEDS seeds
+#                (one-sided sign test, p = 1/32 for 5 of 5)
+#   secondary    time average over ROLLOUT_EARLY (expected ~0) and over the whole run; OLS slope of D_s over the
+#                late checkpoints; per-start entrenchment; matched-accuracy and matched-displacement differences
+# --------------------------------------------------------------------------------------
+N_ROLLOUT_SEEDS = 5
+ROLLOUT_SEED_BASE = SEED + 500  # rollout seed s (1..N_ROLLOUT_SEEDS) trains with seed ROLLOUT_SEED_BASE + s
+ROLLOUT_LATE = (40, 120)
+ROLLOUT_EARLY = (0, 20)
+
+# Margin decomposition (README section 9): teacher-forced log p of DISTRACTOR_SAMPLES random wrong answers per conflict
+# prompt, same digit count (one token per digit) as the KITE / LAMP answers, drawn deterministically per prompt.
+DISTRACTOR_SAMPLES = 4
+DISTRACTOR_SEED = SEED + 105
+
+# --------------------------------------------------------------------------------------
 # Evaluation defaults
 # --------------------------------------------------------------------------------------
 EVAL_CONFLICT_SAMPLES = 4

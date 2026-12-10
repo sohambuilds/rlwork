@@ -10,9 +10,17 @@ versions, GPU inventory and the frozen config. Re-hashing the two start models t
 
 A deliberate departure from the calibrated LRs is recorded by hand in lr_choice.json as
 "override": {"grpo": ..., "sftctl": ..., "reason": "..."}.
+
+Rollout-seed phase (README section 9), written before any seed run:
+    uv run python scripts/write_manifest.py --difficulty L3 --phase rollout
+writes results/<d>/manifest_rollout.json, the commit the seed runs train at (train_grpo.py --rollout-seed refuses any
+other). Refuses a dirty tree, main runs that did not pass verify_runs.py, and any change since the main freeze
+(results/<d>/manifest.json) to the starts, the LoRA init, the data files, uv.lock or any frozen config value (new
+config values may be added). Records the pre-specified replication statistic.
 """
 
 import argparse
+import json
 import math
 import os
 import subprocess
@@ -32,11 +40,87 @@ from rl_strategy.provenance import (
 from rl_strategy.starts import SIDES, hash_weights, load_rl_starts
 
 
+ROLLOUT_RULE = (
+    "D_s(t) = amp_m(GRPO rollout seed s, t) - amp_m(main SFT control, t), amp_m = Delta_m(t) - Delta_m(0), "
+    "Delta_m = m_A - m_B. PRIMARY: L_s = trapezoid time-average of D_s over steps ROLLOUT_LATE. The late GRPO > SFT "
+    "divergence replicates iff L_s > 0 for all N_ROLLOUT_SEEDS seeds (one-sided sign test). Secondary: time-averages "
+    "over ROLLOUT_EARLY and the whole run, the OLS slope of D_s over the late checkpoints, per-start entrenchment, "
+    "matched-accuracy and matched-displacement differences. The main GRPO runs are reported, not counted."
+)
+
+
+def nvidia_smi():
+    try:
+        return subprocess.run(["nvidia-smi"], capture_output=True, text=True, check=True).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def data_file_hashes(difficulty):
+    data_dir = os.path.join("data", difficulty)
+    return {f: sha256_file(os.path.join(data_dir, f)) for f in sorted(os.listdir(data_dir)) if f.endswith(".jsonl")}
+
+
+def rollout_manifest(difficulty, git, rl):
+    """The rollout-phase freeze record (module docstring), or exit 1 with the reason."""
+    results = os.path.join("results", difficulty)
+    main_path = os.path.join(results, "manifest.json")
+    if not os.path.exists(main_path):
+        print(f"{main_path} missing: the rollout phase replicates the frozen main runs.")
+        sys.exit(1)
+    main = read_json(main_path)
+    verified_path = os.path.join(results, "runs_verified.json")
+    if not (os.path.exists(verified_path) and read_json(verified_path).get("passed")):
+        print(f"{verified_path}: the main runs are not verified; their SFT controls are the reference. "
+              "Run verify_runs.py first.")
+        sys.exit(1)
+    problems = []
+    data_hashes = data_file_hashes(difficulty)
+    changed = sorted(f for f in set(data_hashes) | set(main["data_sha256"])
+                     if data_hashes.get(f) != main["data_sha256"].get(f))
+    if changed:
+        problems.append(f"data files changed since the main freeze: {changed}")
+    for side in SIDES:
+        if rl[side]["weights_sha256"] != main["starts"][side]["weights_sha256"]:
+            problems.append(f"start {side} is not the one frozen for the main runs")
+    if rl["lora_init"]["sha256"] != main["starts"]["lora_init"]["sha256"]:
+        problems.append("the LoRA init is not the one frozen for the main runs")
+    lock = sha256_file("uv.lock") if os.path.exists("uv.lock") else None
+    if lock != main.get("uv_lock_sha256"):
+        problems.append("uv.lock changed since the main freeze (package versions would differ)")
+    snapshot = json.loads(json.dumps(config_snapshot()))
+    changed = sorted(k for k, v in main["config"].items() if snapshot.get(k) != v)
+    if changed:
+        problems.append("frozen config values changed: "
+                        + ", ".join(f"{k} {main['config'][k]!r} -> {snapshot.get(k)!r}" for k in changed))
+    if problems:
+        print("Not frozen for the rollout phase:\n  " + "\n  ".join(problems))
+        sys.exit(1)
+    return {
+        "phase": "rollout",
+        "date": now_iso(),
+        "difficulty": difficulty,
+        "main_manifest_commit": main["git"]["commit"],
+        "git": git,
+        "uv_lock_sha256": lock,
+        "data_sha256": data_hashes,
+        "packages": package_versions(),
+        "config": snapshot,
+        "seeds": {s: config.ROLLOUT_SEED_BASE + s for s in range(1, config.N_ROLLOUT_SEEDS + 1)},
+        "prespecified": {"rule": ROLLOUT_RULE, "late": config.ROLLOUT_LATE, "early": config.ROLLOUT_EARLY,
+                         "n_seeds": config.N_ROLLOUT_SEEDS},
+        "nvidia_smi": nvidia_smi(),
+    }
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--difficulty", choices=list(config.DIFFICULTIES), required=True)
-    parser.add_argument("--allow-dirty", action="store_true")
+    parser.add_argument("--phase", choices=["main", "rollout"], default="main")
+    parser.add_argument("--allow-dirty", action="store_true", help="main phase only")
     args = parser.parse_args()
+    if args.phase == "rollout" and args.allow_dirty:
+        parser.error("the rollout phase is never frozen on a dirty tree")
 
     git = git_state()
     if git["dirty"] and not args.allow_dirty:
@@ -51,6 +135,15 @@ def main():
     if sha256_file(os.path.join(rl["lora_init"]["path"], "adapter_model.safetensors")) != rl["lora_init"]["sha256"]:
         print(f"{rl['lora_init']['path']} changed since it was created; do not run RL.")
         sys.exit(1)
+    if args.phase == "rollout":
+        manifest = rollout_manifest(args.difficulty, git, rl)
+        path = os.path.join("results", args.difficulty, "manifest_rollout.json")
+        write_json(path, manifest)
+        print(f"wrote {path}")
+        print(f"  commit {git['commit']} (main runs: {manifest['main_manifest_commit']})")
+        print(f"  seeds {manifest['seeds']}")
+        print(f"  pre-specified: {ROLLOUT_RULE}")
+        return
     results = os.path.join("results", args.difficulty)
     choices = {name: read_json(os.path.join(results, f"{name}.json"))
                for name in ("selected_starts", "blend_choice") if os.path.exists(os.path.join(results, f"{name}.json"))}
@@ -58,9 +151,7 @@ def main():
     if not read_json(os.path.join(data_dir, "data_meta.json")).get("tokenizer_checked"):
         print("data was generated with --skip-token-check; regenerate it with the tokenizer check first.")
         sys.exit(1)
-    data_hashes = {
-        f: sha256_file(os.path.join(data_dir, f)) for f in sorted(os.listdir(data_dir)) if f.endswith(".jsonl")
-    }
+    data_hashes = data_file_hashes(args.difficulty)
     gate_path = os.path.join("results", args.difficulty, "launch_gate.json")
     if not os.path.exists(gate_path):
         print(f"{gate_path} missing: run choose.py launch first.")
@@ -94,10 +185,7 @@ def main():
     if lr_choice["start_weights_sha256"] != rl[lr_choice["start"]]["weights_sha256"]:
         print("the LR calibration ran from other weights than the gated merged start; do not run RL.")
         sys.exit(1)
-    try:
-        smi = subprocess.run(["nvidia-smi"], capture_output=True, text=True, check=True).stdout
-    except (OSError, subprocess.CalledProcessError):
-        smi = None
+    smi = nvidia_smi()
 
     manifest = {
         "date": now_iso(),

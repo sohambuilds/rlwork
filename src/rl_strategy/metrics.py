@@ -169,6 +169,24 @@ def summarize_margins(items: list[dict]) -> dict:
     }
 
 
+def summarize_distractor(items: list[dict]) -> dict:
+    """items: 'lp_kite', 'lp_lamp', 'lp_random' (list) and token counts, per conflict prompt (task_distractor).
+    lp_random of a prompt is the mean over its random answers (mean log-prob, like the other two terms)."""
+    if not items:
+        return {"n": 0}
+    rand = [_mean(x["lp_random"]) for x in items]
+    return {
+        "n": len(items),
+        "mean_lp_kite": _mean(x["lp_kite"] for x in items),
+        "mean_lp_lamp": _mean(x["lp_lamp"] for x in items),
+        "mean_lp_random": _mean(rand),
+        "mean_kite_minus_random": _mean(x["lp_kite"] - r for x, r in zip(items, rand)),
+        "mean_lamp_minus_random": _mean(x["lp_lamp"] - r for x, r in zip(items, rand)),
+        "equal_length_fraction": _mean(x["ntok_kite"] == x["ntok_lamp"] and set(x["ntok_random"]) == {x["ntok_kite"]}
+                                       for x in items),
+    }
+
+
 def summarize_agree_logprob(items: list[dict]) -> dict:
     """items: dicts with 'lp' (summed log-prob of the correct completion) and 'ntok'."""
     if not items:
@@ -266,3 +284,26 @@ def matched_difference(path_a: tuple[list, list], path_b: tuple[list, list], n_l
     if None not in diffs:
         out["mean_difference"] = sum(diffs) / len(diffs)
     return out
+
+
+def time_average(steps: list[float], values: list[float], lo: float, hi: float) -> float | None:
+    """Trapezoid time-average of a trajectory over [lo, hi] (README section 9): the area under the piecewise-linear
+    path through the checkpoints divided by hi - lo. Steps ascending; None if [lo, hi] is not covered."""
+    if hi <= lo or not steps or steps[0] > lo or steps[-1] < hi:
+        return None
+    xs = [lo] + [s for s in steps if lo < s < hi] + [hi]
+    ys = [interpolate_at(steps, values, x) for x in xs]
+    area = sum((x1 - x0) * (y0 + y1) / 2 for x0, x1, y0, y1 in zip(xs, xs[1:], ys, ys[1:]))
+    return area / (hi - lo)
+
+
+def ols_slope(xs: list[float], ys: list[float]) -> float | None:
+    """Least-squares slope of y on x; None with fewer than two distinct x."""
+    n = len(xs)
+    if n < 2:
+        return None
+    mx, my = sum(xs) / n, sum(ys) / n
+    sxx = sum((x - mx) ** 2 for x in xs)
+    if sxx == 0:
+        return None
+    return sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sxx

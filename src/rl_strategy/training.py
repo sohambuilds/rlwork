@@ -15,7 +15,9 @@ What every GRPO / SFT-control run records for scripts/verify_runs.py (README sec
                         scheduler at the base LR, and the trainable tensors re-checked against the init
   prompts_rank<r>.jsonl the prompt ids of each optimiser step as process r actually consumed them (GRPO: from the
                         reward call of that step's generation batch; SFT: from the token ids of the batch fed to the
-                        model), so the per-step prompt sets can be compared across runs
+                        model), so the per-step prompt sets can be compared across runs. GRPO also logs every
+                        completion's (prompt id, reward): the per-step reward groups, hence which prompts carried a
+                        gradient (non-zero reward variance), for the masked-SFT control (README section 9)
   checkpoint-<N>        at exactly checkpoint_steps(max_steps)
 
 Ordering:
@@ -62,7 +64,9 @@ def lora_config() -> LoraConfig:
     )
 
 
-def _shared_args(output_dir: str, *, max_steps: int, lr: float, cpu: bool) -> dict:
+def _shared_args(output_dir: str, *, max_steps: int, lr: float, cpu: bool, seed: int = config.SEED) -> dict:
+    """seed: transformers' global seed (and TRL's per-process generation seed). With the LoRA loaded from disk, no
+    dropout and unshuffled data, the only thing it changes in GRPO is the rollout sampling. data_seed stays fixed."""
     return dict(
         output_dir=output_dir,
         max_steps=max_steps,
@@ -79,7 +83,7 @@ def _shared_args(output_dir: str, *, max_steps: int, lr: float, cpu: bool) -> di
         tf32=None if cpu else True,
         use_cpu=cpu,
         activation_checkpointing=False,
-        seed=config.SEED,
+        seed=seed,
         data_seed=config.SEED,
         logging_steps=1,
         report_to="none",
@@ -102,12 +106,23 @@ def sft_warm_config(output_dir: str, *, max_steps: int = config.WARM_STEPS, cpu:
     )
 
 
-PURPOSES = ("main", "lr_calibration", "lr_matched")
+PURPOSES = ("main", "lr_calibration", "lr_matched", "rollout_seed")
 
 
 def lr_calibration_dir(difficulty: str, method: str, lr: float) -> str:
     """runs/<d>/lrcal/<method>_lr<lr>, e.g. runs/L3/lrcal/grpo_lr3e-05 (method: grpo | sftctl)."""
     return os.path.join("runs", difficulty, "lrcal", f"{method}_lr{lr:.0e}")
+
+
+def rollout_seed_run(side: str, s: int) -> str:
+    """Run name of GRPO rollout seed s (1..N_ROLLOUT_SEEDS) from start `side`: grpo_A_r1, ..."""
+    return f"grpo_{side}_r{s}"
+
+
+def rollout_seed_value(s: int) -> int:
+    if not 1 <= s <= config.N_ROLLOUT_SEEDS:
+        raise ValueError(f"rollout seed must be 1..{config.N_ROLLOUT_SEEDS}, got {s}")
+    return config.ROLLOUT_SEED_BASE + s
 
 
 def checkpoint_steps(max_steps: int) -> list[int]:
@@ -157,27 +172,34 @@ class FreshStartCheck(TrainerCallback):
 
 class PromptLog:
     """prompts_rank<r>.jsonl: one line per optimiser step, {"step": k, "ids": [...]}, step k counted from 1 like the
-    checkpoints. Truncated when a run starts."""
+    checkpoints; GRPO lines also carry "rewards": [[id, reward], ...], one pair per completion of this process.
+    Truncated when a run starts."""
 
     def __init__(self, output_dir: str):
         os.makedirs(output_dir, exist_ok=True)
         self.path = os.path.join(output_dir, f"prompts_rank{rank()}.jsonl")
         open(self.path, "w").close()
 
-    def record(self, step: int, ids) -> None:
+    def record(self, step: int, ids, rewards=None) -> None:
+        row = {"step": step, "ids": list(dict.fromkeys(ids))}
+        if rewards is not None:
+            if len(rewards) != len(ids):
+                raise RuntimeError(f"{len(rewards)} rewards for {len(ids)} completions")
+            row["rewards"] = [[i, float(r)] for i, r in zip(ids, rewards)]
         with open(self.path, "a") as f:
-            f.write(json.dumps({"step": step, "ids": list(dict.fromkeys(ids))}) + "\n")
+            f.write(json.dumps(row) + "\n")
 
 
 def logged_correctness_reward(prompt_log: PromptLog):
-    """correctness_reward that also logs the prompt ids of the generation batch (one call per optimiser step: the
+    """correctness_reward that also logs each completion's prompt id and reward (one call per optimiser step: the
     generation batch is PROMPTS_PER_STEP prompts x NUM_GENERATIONS, split over the processes)."""
 
     def reward(completions, target, trainer_state=None, **kwargs):
         if "id" not in kwargs or trainer_state is None:
             raise RuntimeError("GRPO rows must carry an 'id' column and TRL must pass trainer_state")
-        prompt_log.record(trainer_state.global_step + 1, kwargs["id"])
-        return correctness_reward(completions, target, **kwargs)
+        rewards = correctness_reward(completions, target, **kwargs)
+        prompt_log.record(trainer_state.global_step + 1, kwargs["id"], rewards)
+        return rewards
 
     reward.__name__ = "correctness_reward"  # TRL names the reward metrics after it
     return reward
@@ -227,9 +249,9 @@ def sft_control_config(output_dir: str, *, n_procs: int = 1, max_steps: int = co
 
 
 def grpo_config(output_dir: str, *, max_steps: int = config.GRPO_STEPS, lr: float = config.GRPO_LR,
-                cpu: bool = False) -> GRPOConfig:
+                cpu: bool = False, seed: int = config.SEED) -> GRPOConfig:
     return GRPOConfig(
-        **_shared_args(output_dir, max_steps=max_steps, lr=lr, cpu=cpu),
+        **_shared_args(output_dir, max_steps=max_steps, lr=lr, cpu=cpu, seed=seed),
         per_device_train_batch_size=config.GRPO_PER_DEVICE_BATCH,
         gradient_accumulation_steps=config.GRPO_GRAD_ACCUM,
         num_generations=config.NUM_GENERATIONS,
@@ -385,11 +407,16 @@ def train_sft_control(start_model: str, init_adapter: str, dataset_path: str, ou
 def train_grpo(start_model: str, init_adapter: str, dataset_path: str, output_dir: str, *,
                tokenizer_id: str = config.MODEL_ID, max_steps: int = config.GRPO_STEPS, lr: float = config.GRPO_LR,
                purpose: str = "main", cpu: bool = False, require_full_world: bool = True,
+               rollout_seed: int | None = None,
                expected_start_sha256: str | None = None, expected_init_sha256: str | None = None) -> str:
+    """rollout_seed s (purpose "rollout_seed" only): train with seed ROLLOUT_SEED_BASE + s instead of SEED."""
     n = world_size()
     _check_purpose(purpose)
     if purpose == "lr_matched":
         raise ValueError("lr_matched is an SFT-control purpose")
+    if (purpose == "rollout_seed") != (rollout_seed is not None):
+        raise ValueError("a rollout_seed run needs purpose 'rollout_seed', and only it takes a rollout seed")
+    seed = config.SEED if rollout_seed is None else rollout_seed_value(rollout_seed)
     if require_full_world and n != config.NUM_GPUS:
         raise RuntimeError(
             f"GRPO must run on {config.NUM_GPUS} processes (got {n}) so that each optimiser step sees "
@@ -401,7 +428,7 @@ def train_grpo(start_model: str, init_adapter: str, dataset_path: str, output_di
     save_steps = checkpoint_steps(max_steps)
     trainer = GRPOTrainer(
         model=_load_policy(start_model, init_adapter, cpu),
-        args=grpo_config(output_dir, max_steps=max_steps, lr=lr, cpu=cpu),
+        args=grpo_config(output_dir, max_steps=max_steps, lr=lr, cpu=cpu, seed=seed),
         reward_funcs=logged_correctness_reward(PromptLog(output_dir)),
         train_dataset=dataset,
         processing_class=_tokenizer(tokenizer_id),
@@ -412,7 +439,7 @@ def train_grpo(start_model: str, init_adapter: str, dataset_path: str, output_di
     _write_meta(output_dir, kind="grpo", model_id=tokenizer_id, **start, start_adapter=start["lora_init"],
                 lora_init_loaded_sha256=loaded, optimizer_state="fresh", dataset=dataset_path,
                 dataset_sha256=sha256_file(dataset_path), max_steps=max_steps, lr=lr, save_steps=save_steps,
-                purpose=purpose, world_size=n)
+                purpose=purpose, world_size=n, seed=seed, rollout_seed=rollout_seed)
     trainer.train()
     final = os.path.join(output_dir, "final")
     trainer.save_model(final)

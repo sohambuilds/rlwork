@@ -159,6 +159,25 @@ def test_logged_reward_records_the_step_prompt_ids(tmp_path):
         == [1.0, 1.0, 0.0, 0.0]
     reward(comps, target=[5] * 4, id=[3, 3, 4, 4], trainer_state=SimpleNamespace(global_step=1))
     lines = [json.loads(x) for x in open(tmp_path / "prompts_rank0.jsonl")]
-    assert lines == [{"step": 1, "ids": [7, 9]}, {"step": 2, "ids": [3, 4]}]
+    assert lines == [{"step": 1, "ids": [7, 9], "rewards": [[7, 1.0], [7, 1.0], [9, 0.0], [9, 0.0]]},
+                     {"step": 2, "ids": [3, 4], "rewards": [[3, 1.0], [3, 1.0], [4, 1.0], [4, 1.0]]}]
     with pytest.raises(RuntimeError, match="'id'"):
         reward(comps, target=[5] * 4, trainer_state=SimpleNamespace(global_step=2))
+
+
+def test_rollout_seed_changes_only_the_seed():
+    from rl_strategy.training import grpo_config, rollout_seed_run, rollout_seed_value, train_grpo
+
+    main, seeded = grpo_config("unused", cpu=True), grpo_config("unused", cpu=True, seed=rollout_seed_value(3))
+    assert main.seed == config.SEED and seeded.seed == config.ROLLOUT_SEED_BASE + 3
+    assert seeded.data_seed == main.data_seed == config.SEED and seeded.shuffle_dataset is False
+    a, b = main.to_dict(), seeded.to_dict()
+    assert {k for k in a if a[k] != b.get(k)} == {"seed"}
+    assert rollout_seed_run("B", 2) == "grpo_B_r2"
+    with pytest.raises(ValueError):
+        rollout_seed_value(config.N_ROLLOUT_SEEDS + 1)
+    # a rollout seed only with purpose "rollout_seed" and vice versa (checked before anything is loaded)
+    with pytest.raises(ValueError, match="rollout_seed"):
+        train_grpo("s", "i", "d", "o", purpose="main", rollout_seed=1, cpu=True)
+    with pytest.raises(ValueError, match="rollout_seed"):
+        train_grpo("s", "i", "d", "o", purpose="rollout_seed", cpu=True)

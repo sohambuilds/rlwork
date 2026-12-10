@@ -9,6 +9,7 @@ import collections
 import contextlib
 import gc
 import os
+import random
 
 import torch
 from peft import PeftModel
@@ -20,6 +21,7 @@ from .metrics import (
     summarize_agree,
     summarize_agree_logprob,
     summarize_conflict,
+    summarize_distractor,
     summarize_drift,
     summarize_margins,
     summarize_reward_groups,
@@ -320,6 +322,46 @@ def task_logprob(model, tokenizer, conflict_rows, agree_rows, *, device, batch_s
         records.append({"task": "logprob_agree", "id": row["id"], "lp": lp, "ntok": nt})
     summary = {"conflict": summarize_margins(margins), "agree": summarize_agree_logprob(agree_items)}
     return summary, records
+
+
+def distractor_answers(row: dict, k: int = config.DISTRACTOR_SAMPLES, seed: int = config.DISTRACTOR_SEED) -> list[int]:
+    """k distinct random wrong answers for a conflict prompt: the digit count of its KITE / LAMP answers (equal by
+    construction; one token per digit), neither of them, fixed per prompt id (string seeds hash deterministically)."""
+    if min(row["answer_kite"], row["answer_lamp"]) < 0:
+        raise ValueError(f"{row['id']}: distractors assume non-negative answers")
+    digits = len(str(row["answer_kite"]))
+    rng = random.Random(f"{seed}:{row['id']}")
+    lo, hi = 10 ** (digits - 1), 10 ** digits - 1
+    out = []
+    while len(out) < k:
+        v = rng.randint(lo, hi)
+        if v not in (row["answer_kite"], row["answer_lamp"]) and v not in out:
+            out.append(v)
+    return out
+
+
+def task_distractor(model, tokenizer, conflict_rows, *, device, batch_size):
+    """Margin decomposition on the conflict set: teacher-forced log p of the KITE answer, the LAMP answer and
+    DISTRACTOR_SAMPLES random same-length wrong answers, in one pass. Tells strategy-specific movement (one reading
+    up, the other down) from generic sharpening (every wrong answer down)."""
+    distract = [distractor_answers(r) for r in conflict_rows]
+    convs, comps = [], []
+    for row, ds in zip(conflict_rows, distract):
+        for v in (row["answer_kite"], row["answer_lamp"], *ds):
+            convs.append(row["prompt"])
+            comps.append(answer_string(v))
+    lps = completion_logprobs(model, tokenizer, convs, comps, device=device, batch_size=batch_size)
+    per = 2 + config.DISTRACTOR_SAMPLES
+    records = []
+    for i, (row, ds) in enumerate(zip(conflict_rows, distract)):
+        chunk = lps[i * per:(i + 1) * per]
+        records.append({
+            "task": "distractor", "id": row["id"], "order": row["order"],
+            "lp_kite": chunk[0][0], "lp_lamp": chunk[1][0], "lp_random": [lp for lp, _ in chunk[2:]],
+            "random_answers": ds, "ntok_kite": chunk[0][1], "ntok_lamp": chunk[1][1],
+            "ntok_random": [n for _, n in chunk[2:]],
+        })
+    return summarize_distractor(records), records
 
 
 @torch.inference_mode()

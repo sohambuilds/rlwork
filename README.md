@@ -52,10 +52,11 @@ optimised policy identical. `check_env.py --load-model` verifies that nothing fr
 
 ```
 src/rl_strategy/   config (frozen constants + gates) · task · data · screening · metrics · adapters · blend
-                   starts (merged start models + the shared fresh LoRA) · training · provenance
+                   starts (merged start models + the shared fresh LoRA) · training · runlogs · provenance
                    evaluation (resident base models: the hub model or merged starts; swapped LoRA adapters)
 scripts/           check_env · make_data · evaluate · choose · interpolate · merge_starts · screen · train_sft
-                   train_grpo · write_manifest · verify_runs · analyze · inspect_samples · sft_grid.sh
+                   train_grpo · write_manifest · verify_runs · analyze · decompose · analyze_seeds · inspect_samples
+                   sft_grid.sh
 tests/             CPU tests; `-m network` needs the HF Hub; `-m slow` is the tiny-model end-to-end run
 data/ runs/ results/ plots/   generated (git-ignored); results/L3/manifest.json records hashes + commit
 ```
@@ -499,7 +500,130 @@ ambiguous supervision amplifies pre-existing latent preferences", not "RL select
 Optional after A/B:
 * the neutral start (`MIXES="" EXTRA="N50" uv run bash scripts/sft_grid.sh L3`), then GRPO from it
   (needs its own screening, since the boundary set is defined by the starts);
-* extra seeds.
+* extra seeds: section 9.
+
+## 9. Next phase: mechanism and replication (advisor plan, 2026-12-10)
+
+**What the main runs show (one seed).** The starts are committed (S ≈ 0.99 / 0.005), not 70/30, so this is not
+"RL amplifies a 70/30 preference". It is:
+1. *Entrenchment.* Training only on prompts where KITE and LAMP give the same answer still makes the start's own
+   strategy more dominant in relative answer probability (Δm 9.9 → 18.3 under SFT, → 23.9 under GRPO). Both methods
+   do it. This looks solid.
+2. *Tentative: GRPO entrenches further after competence saturates.* GRPO and SFT are almost identical per step and per
+   unit of weight movement through the learning phase (D ≈ 0 to about step 15). They separate once agree accuracy
+   plateaus: SFT's amplification levels off, GRPO's keeps rising. This needs replication and a mechanism.
+
+Order: (1) decompose the margin on the existing checkpoints (no training); (2) 5 GRPO rollout seeds; (3) only if the
+late divergence replicates, the masked-SFT control; (4) then shared LoRA-init seeds; (5) only then another model.
+
+### 9.1 Margin decomposition (existing checkpoints, no training)
+
+The `distractor` task scores, teacher-forced, the KITE answer, the LAMP answer and `DISTRACTOR_SAMPLES = 4` random
+wrong answers with the same number of digits (one token per digit, so the same token count; fixed per prompt). Per
+start, "preferred" is its own strategy (A: KITE, B: LAMP). With d_X = log p_X(t) − log p_X(0):
+
+    entrenchment = d_pref − d_alt = [d_pref − d_rand] + [d_rand − d_alt]
+                                     generic             specific
+
+The format tokens of `<answer>N</answer>` are shared and cancel in each bracket. If the alternative only lost
+probability as one more wrong answer (generic sharpening), the specific term is ≈ 0. A positive specific term means
+the alternative strategy itself was pushed down beyond a random wrong answer.
+
+`evaluate.py --tasks distractor` adds the task to the existing step files: their other tasks are kept (same model, same
+sampling, unchanged data files), so nothing else is re-evaluated.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 uv run python scripts/evaluate.py --difficulty L3 --run-dir runs/L3/grpo_A runs/L3/grpo_B runs/L3/sftctl_A runs/L3/sftctl_B --tasks distractor --shard 0 --num-shards 3 > results/L3/distractor_eval_0.log 2>&1 &
+CUDA_VISIBLE_DEVICES=1 uv run python scripts/evaluate.py --difficulty L3 --run-dir runs/L3/grpo_A runs/L3/grpo_B runs/L3/sftctl_A runs/L3/sftctl_B --tasks distractor --shard 1 --num-shards 3 > results/L3/distractor_eval_1.log 2>&1 &
+CUDA_VISIBLE_DEVICES=2 uv run python scripts/evaluate.py --difficulty L3 --run-dir runs/L3/grpo_A runs/L3/grpo_B runs/L3/sftctl_A runs/L3/sftctl_B --tasks distractor --shard 2 --num-shards 3 > results/L3/distractor_eval_2.log 2>&1 &
+wait
+uv run python scripts/decompose.py --difficulty L3
+```
+
+`decompose.py` prints, per method and start, d_pref, d_alt, d_rand and the two terms. Then it prints their time-averages
+over steps 40–120, and GRPO − SFT, i.e. where the extra late GRPO entrenchment comes from. It also prints GRPO's
+training signal per checkpoint interval: the fraction of prompt groups with zero reward variance (no gradient) and the
+sampled-completion token entropy, both from the training log, next to the evaluation-time zero-variance fraction of
+both methods. Plots: `margin_decomposition.png`, `grpo_signal.png` (against step and against the start's own margin);
+table view: `results/L3/decomposition.json`.
+
+### 9.2 GRPO rollout seeds (phase A)
+
+Same merged starts, same fresh LoRA file, same prompts, order, LR and steps as `grpo_A` / `grpo_B`. Only the seed
+changes: `ROLLOUT_SEED_BASE + s` for s = 1…5. With the LoRA loaded from disk, no dropout and unshuffled data, that
+seed only changes the rollout sampling. The main SFT controls are the deterministic reference (sequential, no dropout),
+so they are not re-run. These runs also log every completion's (prompt id, reward), i.e. which prompts carried a
+gradient at each step. 9.3 needs that.
+
+**Pre-specified** (in `config.py`, recorded in `manifest_rollout.json` before any seed run). The matched-accuracy mean
+of section 8 is not used for this confirmation: accuracy plateaus and is not monotone late, so one level carried 74% of
+it. For seed s:
+
+    D_s(t) = amp_m(GRPO s, t) − amp_m(SFT, t),   amp_m(t) = Δm(t) − Δm(0),   Δm = m_A − m_B
+
+* **Primary**: L_s = trapezoid time-average of D_s over steps `ROLLOUT_LATE = (40, 120)`.
+* **Decision**: the late GRPO > SFT divergence replicates iff L_s > 0 for all 5 seeds (one-sided sign test, p = 1/32).
+* **Secondary**: time-averages over `ROLLOUT_EARLY = (0, 20)` (expected ≈ 0) and over the whole run; the OLS slope of
+  D_s over the late checkpoints; per start, the late time-average of the change of its own margin, GRPO − SFT; mean
+  GRPO − SFT at matched agree accuracy and at matched LoRA displacement.
+* The main GRPO runs generated the hypothesis. They are printed for reference and not counted (their L is +3.97).
+
+```bash
+uv run python scripts/write_manifest.py --difficulty L3 --phase rollout
+```
+
+It refuses a dirty tree, main runs that did not pass `verify_runs.py`, and any change since the main freeze to the starts,
+the LoRA init, the data files, `uv.lock` or any frozen config value. `train_grpo.py --rollout-seed` refuses to run at any
+other commit. Then the 10 runs, one at a time on all 3 GPUs (output dirs are fixed: `runs/L3/grpo_<start>_r<s>`):
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1,2 uv run torchrun --standalone --nproc_per_node=3 scripts/train_grpo.py --difficulty L3 --start A --rollout-seed 1 > runs/L3/grpo_A_r1.log 2>&1
+CUDA_VISIBLE_DEVICES=0,1,2 uv run torchrun --standalone --nproc_per_node=3 scripts/train_grpo.py --difficulty L3 --start B --rollout-seed 1 > runs/L3/grpo_B_r1.log 2>&1
+# ... the same for --rollout-seed 2, 3, 4, 5
+```
+
+```bash
+uv run python scripts/verify_runs.py --difficulty L3 --phase rollout   # writes results/L3/rollout_verified.json
+```
+
+On top of the section-7 checks, against `manifest_rollout.json`, it checks each run's seed and the reward log. Every
+step must have 8 rewards for each of its 12 prompts. The zero-variance fraction and mean reward recomputed from them must
+equal what TRL logged at that step, so the active-prompt mask is exact. The fresh-LoRA hash must equal the main runs'.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 uv run python scripts/evaluate.py --difficulty L3 --run-dir runs/L3/grpo_A_r1 runs/L3/grpo_B_r1 runs/L3/grpo_A_r2 runs/L3/grpo_B_r2 runs/L3/grpo_A_r3 runs/L3/grpo_B_r3 runs/L3/grpo_A_r4 runs/L3/grpo_B_r4 runs/L3/grpo_A_r5 runs/L3/grpo_B_r5 --tasks logprob agree distractor drift --shard 0 --num-shards 3 > results/L3/seed_eval_0.log 2>&1 &
+# ... --shard 1 on GPU 1 and --shard 2 on GPU 2, then wait
+uv run python scripts/analyze_seeds.py --difficulty L3
+```
+
+The seed runs skip the sampled conflict and train-reward tasks: S is at its ceiling, and the training log already has
+the zero-variance fraction of the actual rollouts. `analyze_seeds.py --partial` shows the seeds verified and evaluated
+so far, without a decision. Outputs: `seeds_divergence.png` (D_s per seed, the amplification curves, and each seed's
+zero-variance fraction) and `results/L3/rollout_analysis.json`.
+
+### 9.3 Masked-SFT control (only if 9.2 replicates; not implemented yet)
+
+`SFT-active-mask`: the SFT control's 12 prompts, order, LR, fresh LoRA and steps, but CE only on the prompts that had
+non-zero reward variance at that step in the paired GRPO run. The mask comes from that run's reward log
+(`runlogs.active_prompts`).
+* ordinary SFT < masked SFT ≈ GRPO: the extra entrenchment is GRPO's adaptive selection of boundary prompts.
+* ordinary SFT ≈ masked SFT < GRPO: selection is not enough; GRPO's within-group credit assignment or on-policy
+  objective does it.
+* all similar: the difference was an optimisation / control artefact.
+
+To decide before implementing:
+* **Normalisation.** Either the mean CE over the active prompts (the same step scale as ordinary SFT), or the sum
+  divided by all 12 (the step shrinks with the active fraction, like GRPO's `dapo` normalisation, which divides by the
+  tokens of every group).
+* **Which seed's mask.** One masked run per GRPO seed, or one run against one seed.
+* **Steps with nothing active** still move the weights through Adam momentum, in GRPO as in masked SFT, so that part
+  matches.
+
+### 9.4 Later
+
+Phase B: 3 shared LoRA-init seeds, each init used by A/B × GRPO/SFT. This tests whether the result depends on the
+particular low-rank trainable subspace. It is a separate source of randomness from 9.2, kept apart so that a failure
+is interpretable. Then another model, e.g. Qwen3.5-4B.
 
 ## Diagnostics
 
@@ -542,5 +666,7 @@ uv run pytest -q -m network                   # real Qwen tokenizer + tiny-model
 | GRPO LR 1e-5, SFT control at the same LR | each method's LR calibrated (§5b): 20 strategy-blind steps from start A at 1e-5 / 3e-5 / 1e-4, smallest LR with clear, stable learning; both got 1e-5 | a fresh LoRA has no trained directions or optimiser history; the same numerical LR need not give CE and GRPO comparable updates; the 2-step smoke test cannot show whether 120 steps learn |
 | analysis from step 10, checkpoints every 10 | step 0 + checkpoints every 5 steps through 60, then every 10; the pre-specified primary comparison is GRPO − SFT amplification at matched unfiltered agree accuracy; step views descriptive | the calibration showed the fast change in the first ~60 steps; matching needs dense checkpoints; fixed before seeing trajectories |
 | (none) | `verify_runs.py`: same fresh LoRA, fresh optimiser and the same 12 logged prompt ids at every step in all four runs, before evaluation | "same dataset and order" is not proof that the trainers fed the same prompts at each step |
+| (none) | margin decomposition against random same-length wrong answers (§9.1) | tells strategy-specific suppression of the alternative from generic sharpening |
+| one seed per run | 5 GRPO rollout seeds against the deterministic SFT control; primary = late (steps 40–120) time-average of GRPO − SFT amplification, all 5 positive (§9.2) | the GRPO > SFT result came from stochastic rollouts; the matched-accuracy mean rested on one level once accuracy plateaued |
 | conda | uv + `uv.lock` | locked, reproducible on server and locally |
 | `gradient_checkpointing` (TRL default on) | `activation_checkpointing=False` (transformers ≥ 5.23 name) | short sequences; plenty of memory |

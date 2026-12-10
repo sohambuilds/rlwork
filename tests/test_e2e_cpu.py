@@ -32,6 +32,7 @@ from rl_strategy.evaluation import (
     sampling_params,
     task_agree,
     task_conflict,
+    task_distractor,
     task_drift,
     task_logprob,
     task_reward,
@@ -130,7 +131,14 @@ def test_pipeline_runs_end_to_end_on_cpu(tmp_path, monkeypatch):
         assert meta["save_steps"] == [2] and os.path.isdir(os.path.join("runs", run, "checkpoint-2"))
         logged = read_jsonl(os.path.join("runs", run, "prompts_rank0.jsonl"))
         n = per_step[run]
-        assert logged == [{"step": k, "ids": filtered_ids[(k - 1) * n:k * n]} for k in (1, 2)]
+        assert [{"step": x["step"], "ids": x["ids"]} for x in logged] \
+            == [{"step": k, "ids": filtered_ids[(k - 1) * n:k * n]} for k in (1, 2)]
+        if run == "grpo_A":  # every completion's (prompt id, reward): NUM_GENERATIONS per prompt
+            for x in logged:
+                assert len(x["rewards"]) == n * config.NUM_GENERATIONS
+                assert {pid for pid, _ in x["rewards"]} == set(x["ids"])
+        else:
+            assert all("rewards" not in x for x in logged)
 
     # The SFT control has a real gradient, so its adapter must move. (GRPO with a tiny random model gets
     # zero reward and only truncated completions, which are masked, so its update is legitimately zero;
@@ -184,3 +192,13 @@ def test_pipeline_runs_end_to_end_on_cpu(tmp_path, monkeypatch):
         d1, rec = task_drift(model, tok, agree, device="cpu", batch_size=4)
     assert d0["n"] == 6 and d0["mean_kl"] == 0.0 and d0["mean_delta_logprob"] == 0.0
     assert d1["mean_kl"] > 0 and len(rec) == 6 and rec[0]["task"] == "drift"
+
+    # margin decomposition (README section 9): re-scores KITE / LAMP exactly as the logprob task, plus random
+    # same-length wrong answers of the same token count
+    with hosts.activate(start_b, ctl) as model:
+        dis, drec = task_distractor(model, tok, conflict, device="cpu", batch_size=4)
+        lp, _ = task_logprob(model, tok, conflict, agree, device="cpu", batch_size=4)
+    assert dis["n"] == 6 and dis["equal_length_fraction"] == 1.0 and len(drec) == 6
+    assert len(drec[0]["lp_random"]) == config.DISTRACTOR_SAMPLES
+    assert dis["mean_lp_kite"] - dis["mean_lp_lamp"] == pytest.approx(lp["conflict"]["mean_margin_total"], abs=1e-4)
+    assert dis["mean_lp_random"] < 0

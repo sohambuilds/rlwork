@@ -9,6 +9,8 @@ Tasks
                   --train-reward-samples per prompt; 16 for the launch-gate confirmation
     drift         strategy-blind distance from the start on agree_eval: KL(pi_t || pi_0) teacher-forced on the
                   correct answer and the change in log p(correct); pi_0 = the same model with its LoRA disabled
+    distractor    margin decomposition on conflict_eval: teacher-forced log p of the KITE answer, the LAMP answer and
+                  random same-length wrong answers (README section 9)
     reward        calibration diagnostic: samples on each data/calibration/<level>.jsonl prompt
 
 Models
@@ -24,7 +26,10 @@ Models
 
 Existing outputs are reused only if they come from the same base and adapter (weights sha256) and cover every
 requested task / level with the same settings on the same data files (hashes recorded in each output); otherwise
-the model is re-evaluated. --overwrite forces it. Models are evaluated grouped by base, one base resident at a time.
+the requested tasks are evaluated. Tasks of an existing output that were not requested are kept (merged into the new
+output) when it comes from the same base and adapter, with the same sampling, on unchanged data files; e.g.
+--tasks distractor adds the decomposition to finished trajectories. --overwrite re-evaluates the requested tasks.
+Models are evaluated grouped by base, one base resident at a time.
 
 Examples
     # gate the merged starts (README section 2c), then confirm the filtered set (fresh seed, two 8-sample groups)
@@ -54,6 +59,7 @@ from rl_strategy.evaluation import (
     sampling_params,
     task_agree,
     task_conflict,
+    task_distractor,
     task_drift,
     task_logprob,
     task_reward,
@@ -61,8 +67,8 @@ from rl_strategy.evaluation import (
 from rl_strategy.provenance import git_state, now_iso, package_versions, read_json, sha256_file, write_json
 from rl_strategy.starts import adapter_base, identity, identity_matches, is_full_model, load_rl_starts
 
-TASKS = ("conflict", "agree", "logprob", "train_reward", "drift", "reward")
-STRATEGY_TASKS = ("conflict", "logprob")  # never run on LR-calibration runs
+TASKS = ("conflict", "agree", "logprob", "train_reward", "drift", "distractor", "reward")
+STRATEGY_TASKS = ("conflict", "logprob", "distractor")  # never run on LR-calibration runs
 # data/<d>/ files each task reads; their hashes decide whether an existing output is still valid
 TASK_FILES = {
     "conflict": ("conflict_eval.jsonl",),
@@ -70,7 +76,64 @@ TASK_FILES = {
     "logprob": ("conflict_eval.jsonl", "agree_eval.jsonl"),
     "train_reward": (FILTERED_FILE,),
     "drift": ("agree_eval.jsonl",),
+    "distractor": ("conflict_eval.jsonl",),
 }
+# the settings key each sampled task records, and the record "task" names each task writes
+TASK_SETTING = {"conflict": "conflict_samples", "agree": "agree_samples", "train_reward": "train_reward_samples",
+                "reward": "reward_samples"}
+SAMPLING_KEYS = ("temperature", "top_p", "top_k", "sampling_override")
+
+
+def record_task(name):
+    """The evaluate.py task a records-file entry belongs to."""
+    if name.startswith("logprob_"):
+        return "logprob"
+    if name == "reward_train":
+        return "train_reward"
+    if name.startswith("reward_"):
+        return "reward"
+    return name
+
+
+def merge_existing(path, summary, records, file_hash):
+    """Keep the tasks of an existing output at `path` that this evaluation did not run, if that output is from the
+    same base and adapter, with the same sampling, and each kept task's data files are unchanged (file_hash(name)
+    gives the current hash). Returns the merged (summary, records)."""
+    if not os.path.exists(path):
+        return summary, records
+    old = read_json(path)
+    ident = {k: summary[k] for k in ("base", "base_sha256", "adapter", "adapter_sha256")}
+    if not identity_matches(old, ident):
+        return summary, records
+    if any(old.get("settings", {}).get(k) != summary["settings"].get(k) for k in SAMPLING_KEYS):
+        return summary, records
+    old_hashes = old.get("data_sha256") or {}
+    keep = [t for t in old.get("tasks", {}) if t not in summary["tasks"]
+            and all(old_hashes.get(f) is not None and old_hashes.get(f) == file_hash(f) for f in TASK_FILES.get(t, ()))]
+    if not keep:
+        return summary, records
+    summary["data_sha256"] = dict(summary["data_sha256"])
+    for t in keep:
+        summary["tasks"][t] = old["tasks"][t]
+        if t in TASK_SETTING:
+            summary["settings"][TASK_SETTING[t]] = old["settings"].get(TASK_SETTING[t])
+        for f in TASK_FILES.get(t, ()):
+            summary["data_sha256"][f] = old_hashes[f]
+    if "reward" in keep:
+        summary["calibration_sha256"] = old.get("calibration_sha256", {})
+    summary["merged"] = {"tasks": keep, "evaluated": old.get("evaluated"), "git": old.get("git")}
+    old_records = path[: -len(".json")] + ".records.jsonl"
+    if os.path.exists(old_records):
+        with open(old_records, encoding="utf-8") as f:
+            kept = [r for r in map(json.loads, f) if record_task(r.get("task", "")) in keep]
+        records = kept + records
+    return summary, records
+
+
+def current_hash(difficulty, name):
+    """sha256 of data/<difficulty>/<name> now, or None if there is no such file."""
+    path = os.path.join("data", difficulty or "", name)
+    return sha256_file(path) if difficulty and os.path.exists(path) else None
 
 
 def model_from_path(path):
@@ -233,7 +296,7 @@ def main():
             parser.error(f"missing {missing} in {data_dir}" + (" (run screen.py select first)"
                                                                 if FILTERED_FILE in missing else ""))
         data_hashes = {f: sha256_file(os.path.join(data_dir, f)) for f in files}
-        if {"conflict", "logprob"} & needs_difficulty:
+        if {"conflict", "logprob", "distractor"} & needs_difficulty:
             data["conflict"] = read_jsonl(os.path.join(data_dir, "conflict_eval.jsonl"))
         if {"agree", "logprob", "drift"} & needs_difficulty:
             data["agree"] = read_jsonl(os.path.join(data_dir, "agree_eval.jsonl"))
@@ -277,7 +340,7 @@ def main():
             "evaluated": now_iso(),
             "git": git_state(),
             "packages": package_versions(),
-            "data_sha256": data_hashes,
+            "data_sha256": dict(data_hashes),
             "calibration_sha256": calib_hashes,
             "settings": {
                 "conflict_samples": args.conflict_samples,
@@ -322,6 +385,11 @@ def main():
                 s, r = task_drift(model, tok, data["agree"], device=args.device, batch_size=args.logprob_batch)
                 summary["tasks"]["drift"] = s
                 records += r
+            if "distractor" in args.tasks:
+                s, r = task_distractor(model, tok, data["conflict"], device=args.device,
+                                       batch_size=args.logprob_batch)
+                summary["tasks"]["distractor"] = s
+                records += r
             if "train_reward" in args.tasks:
                 s, r = task_reward(model, tok, data["train_reward"], n=args.train_reward_samples,
                                    device=args.device, batch_prompts=max(1, args.batch_prompts // 2),
@@ -340,7 +408,9 @@ def main():
 
         out_dir = ctx["out_dir"]
         os.makedirs(out_dir, exist_ok=True)
-        write_json(os.path.join(out_dir, f"{name}.json"), summary)
+        out_path = os.path.join(out_dir, f"{name}.json")
+        summary, records = merge_existing(out_path, summary, records, lambda f: current_hash(args.difficulty, f))
+        write_json(out_path, summary)
         with open(os.path.join(out_dir, f"{name}.records.jsonl"), "w", encoding="utf-8", newline="\n") as f:
             for rec in records:
                 f.write(json.dumps(rec) + "\n")
@@ -355,6 +425,12 @@ def main():
             s = brief["drift"]
             print(f"[{label}] drift KL(pi_t||pi_0)={s['mean_kl']:.4f} nats/answer, "
                   f"delta log p(correct)={s['mean_delta_logprob']:+.4f}")
+        if "distractor" in brief:
+            s = brief["distractor"]
+            print(f"[{label}] log p: KITE {s['mean_lp_kite']:.3f}  LAMP {s['mean_lp_lamp']:.3f}  "
+                  f"random wrong {s['mean_lp_random']:.3f}  (equal length {s['equal_length_fraction']:.3f})")
+        if summary.get("merged"):
+            print(f"[{label}] kept {summary['merged']['tasks']} from the existing output")
         if "train_reward" in brief:
             s = brief["train_reward"]
             by_size = " ".join(f"zero_std@{k}={v:.3f}" for k, v in s["zero_std_by_group_size"].items())

@@ -130,3 +130,100 @@ def test_inconsistencies_fail(world, monkeypatch, capsys, breakage, failing):
         assert f"FAIL {failing}" in printed and not out["runs"]["sftctl_B"]["passed"]
     else:
         assert "identical fresh LoRA FAIL" in " ".join(printed.split())
+
+
+# ---------------------------------------------------------------------------------------- rollout phase (section 9)
+def _group(k, j):
+    """Deterministic fake reward group for prompt j of step k: some all-equal (no gradient), some mixed."""
+    G = config.NUM_GENERATIONS
+    return [1.0] * G if (k + j) % 3 == 0 else [0.0] * G if (k + j) % 3 == 1 else [1.0] * (G // 2) + [0.0] * (G // 2)
+
+
+def _fake_seed_run(ids, side, s):
+    from rl_strategy.training import rollout_seed_run, rollout_seed_value
+
+    name = rollout_seed_run(side, s)
+    run = _fake_run(name, "grpo", side, ids, FILTERED_FILE, config.NUM_GPUS)
+    meta = json.load(open(os.path.join(run, "run_meta.json")))
+    meta.update(purpose="rollout_seed", rollout_seed=s, seed=rollout_seed_value(s))
+    meta["git"]["commit"] = "rollout"
+    write_json(os.path.join(run, "run_meta.json"), meta)
+    n, share, hist = config.NUM_GPUS, P // config.NUM_GPUS, []
+    for r in range(n):
+        rows = []
+        for k in range(1, config.GRPO_STEPS + 1):
+            mine = ids[(k - 1) * P + r * share:(k - 1) * P + (r + 1) * share]
+            pairs = [[pid, x] for j, pid in enumerate(mine) for x in _group(k, r * share + j)]
+            rows.append({"step": k, "ids": mine, "rewards": pairs})
+        _jsonl(os.path.join(run, f"prompts_rank{r}.jsonl"), rows)
+    for k in range(1, config.GRPO_STEPS + 1):
+        groups = [_group(k, j) for j in range(P)]
+        hist.append({"step": k, "frac_reward_zero_std": sum(len(set(g)) == 1 for g in groups) / P,
+                     "reward": sum(map(sum, groups)) / (P * config.NUM_GENERATIONS)})
+    write_json(os.path.join(run, "trainer_state.json"), {"global_step": config.GRPO_STEPS, "log_history": hist})
+    return run
+
+
+@pytest.fixture
+def rollout_world(world):
+    ids = [f"p{i}" for i in range(config.N_RL_TRAIN)]
+    manifest = json.load(open(os.path.join("results", D, "manifest.json")))
+    write_json(os.path.join("results", D, "manifest_rollout.json"), {**manifest, "git": {"commit": "rollout"}})
+    write_json(os.path.join("results", D, "runs_verified.json"),
+               {"passed": True, "lora_init_loaded_sha256": "init-tensors"})
+    return {(side, s): _fake_seed_run(ids, side, s)
+            for s in range(1, config.N_ROLLOUT_SEEDS + 1) for side in ("A", "B")}
+
+
+def _verify_rollout(monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["verify_runs.py", "--difficulty", D, "--phase", "rollout"])
+    _load().main()
+    return json.load(open(os.path.join("results", D, "rollout_verified.json")))
+
+
+def test_rollout_runs_pass(rollout_world, monkeypatch, capsys):
+    out = _verify_rollout(monkeypatch)
+    assert out["passed"] and out["phase"] == "rollout" and len(out["runs"]) == 2 * config.N_ROLLOUT_SEEDS
+    assert out["runs"]["grpo_B_r5"]["seed"] == config.ROLLOUT_SEED_BASE + 5
+    assert "ALL RUNS VERIFIED" in capsys.readouterr().out
+
+
+def test_logged_reward_groups_give_the_active_mask(rollout_world):
+    from rl_strategy.runlogs import active_prompts, group_stats, reward_groups
+
+    groups = reward_groups(rollout_world[("A", 1)])
+    assert len(groups) == config.GRPO_STEPS and all(len(g) == P for g in groups.values())
+    active = active_prompts(groups)
+    assert active[1]["p0"] is False and active[1]["p1"] is True and active[1]["p2"] is False  # (1+j) % 3
+    assert group_stats(groups)[1]["frac_zero_std"] == pytest.approx(8 / 12)
+
+
+@pytest.mark.parametrize("breakage, failing", [
+    ("seed", "rollout seed"),
+    ("group", "reward groups"),
+    ("trl", "reward groups"),
+    ("commit", "frozen commit, clean tree"),
+])
+def test_rollout_inconsistencies_fail(rollout_world, monkeypatch, capsys, breakage, failing):
+    run = rollout_world[("B", 3)]
+    if breakage == "seed":  # trained with the main seed
+        meta = json.load(open(os.path.join(run, "run_meta.json")))
+        meta["seed"] = config.SEED
+        write_json(os.path.join(run, "run_meta.json"), meta)
+    elif breakage == "group":  # a completion's reward missing from the log
+        rows = [json.loads(x) for x in open(os.path.join(run, "prompts_rank1.jsonl"))]
+        rows[10]["rewards"] = rows[10]["rewards"][1:]
+        _jsonl(os.path.join(run, "prompts_rank1.jsonl"), rows)
+    elif breakage == "trl":  # the logged rewards do not reproduce what TRL computed at that step
+        state = json.load(open(os.path.join(run, "trainer_state.json")))
+        state["log_history"][41]["frac_reward_zero_std"] += 1 / 12
+        write_json(os.path.join(run, "trainer_state.json"), state)
+    elif breakage == "commit":  # trained at the main-run commit, not the rollout freeze
+        meta = json.load(open(os.path.join(run, "run_meta.json")))
+        meta["git"]["commit"] = "frozen"
+        write_json(os.path.join(run, "run_meta.json"), meta)
+    with pytest.raises(SystemExit):
+        _verify_rollout(monkeypatch)
+    printed = capsys.readouterr().out
+    assert f"FAIL {failing}" in printed
+    assert not json.load(open(os.path.join("results", D, "rollout_verified.json")))["runs"]["grpo_B_r3"]["passed"]
