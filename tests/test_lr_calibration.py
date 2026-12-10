@@ -65,6 +65,7 @@ def _fake_calibration(root, curves):
     """runs/L3/lrcal/<name> + results/L3/lrcal/<name>/step_*.json for {name: (kind, lr, {step: (unseen, acc)})}."""
     from rl_strategy.data import CONTROL_FILE, FILTERED_FILE
     from rl_strategy.provenance import sha256_file, write_json
+    from rl_strategy.training import checkpoint_steps
 
     write_json("results/L3/rl_starts.json", {
         "A": {"model": "runs/L3/starts/A", "weights_sha256": "wA", "source_adapter": {"path": "runs/L3/sft/A70/final"}},
@@ -80,7 +81,7 @@ def _fake_calibration(root, curves):
         write_json(f"runs/L3/lrcal/{name}/run_meta.json", {
             "kind": kind, "purpose": "lr_calibration", "lr": lr, "start_weights_sha256": "wA",
             "dataset": dataset, "dataset_sha256": sha256_file(dataset), "max_steps": config.LR_CAL_STEPS,
-            "save_every": config.LR_CAL_SAVE_EVERY})
+            "save_steps": checkpoint_steps(config.LR_CAL_STEPS)})
         write_json(f"runs/L3/lrcal/{name}/trainer_state.json", {"log_history": [
             {"step": s, "reward": 0.4, "loss": 1.0, "grad_norm": 0.5, "frac_reward_zero_std": 0.4,
              "parse_rate": 0.99, "entropy": 0.3} for s in range(1, config.LR_CAL_STEPS + 1)]})
@@ -100,7 +101,7 @@ def _fake_calibration(root, curves):
 
 
 def _curve(gain, acc_drop=0.0):
-    steps = range(0, config.LR_CAL_STEPS + 1, config.LR_CAL_SAVE_EVERY)
+    steps = (0, 5, 10, 15, 20)
     last = config.LR_CAL_STEPS
     return {s: (0.40 + gain * s / last, 0.45 - acc_drop * s / last) for s in steps}
 
@@ -116,6 +117,13 @@ def test_choose_lr_on_synthetic_runs(tmp_path, monkeypatch, capsys):
         "sftctl_lr3e-05": ("sft_control", 3e-5, _curve(0.04)),
         "sftctl_lr1e-04": ("sft_control", 1e-4, _curve(0.12)),
     })
+    # the calibration runs already on the server record save_every (before the schedule was recorded)
+    legacy = "runs/L3/lrcal/sftctl_lr1e-05/run_meta.json"
+    meta = json.load(open(legacy))
+    del meta["save_steps"]
+    meta["save_every"] = 5
+    with open(legacy, "w") as f:
+        json.dump(meta, f)
     ch.lr_calibration("L3")
     out = json.load(open("results/L3/lr_choice.json"))
     assert out["choice"] == {"grpo": 3e-5, "sftctl": 1e-4}

@@ -1,5 +1,7 @@
 """Builds the real TRL 1.19 configs on CPU: catches API drift and checks the matching invariants."""
 
+import json
+
 import pytest
 
 from rl_strategy import config
@@ -46,7 +48,7 @@ def test_grpo_settings(cfgs):
     assert g.use_vllm is False
     assert g.steps_per_generation == config.GRPO_GRAD_ACCUM
     assert g.generation_batch_size % config.NUM_GENERATIONS == 0
-    assert g.save_steps == config.SAVE_EVERY and g.save_only_model
+    assert g.save_steps == config.SAVE_DENSE_EVERY and g.save_only_model  # SaveSchedule sets the exact steps
 
 
 def test_hub_kernels_are_off_everywhere(cfgs):
@@ -72,6 +74,36 @@ def test_control_matches_grpo_optimisation(cfgs):
     assert c.max_steps == g.max_steps == config.GRPO_STEPS
     assert c.per_device_train_batch_size * c.gradient_accumulation_steps == config.PROMPTS_PER_STEP
     assert c.save_steps == g.save_steps
+
+
+def test_checkpoint_schedule():
+    from rl_strategy.training import checkpoint_steps
+
+    assert checkpoint_steps(config.GRPO_STEPS) == [*range(5, 61, 5), *range(70, 121, 10)]
+    assert checkpoint_steps(config.LR_CAL_STEPS) == [5, 10, 15, 20]  # what the LR calibration ran with
+    assert checkpoint_steps(2) == [2]  # smoke runs save their last step
+    assert checkpoint_steps(63) == [*range(5, 61, 5), 63]
+
+
+def test_save_schedule_overrides_the_default_flow():
+    """SaveSchedule runs after transformers' DefaultFlowCallback and decides alone whether a step saves."""
+    from transformers import TrainerControl, TrainerState
+    from transformers.trainer_callback import DefaultFlowCallback
+
+    from rl_strategy.training import SaveSchedule, checkpoint_steps
+
+    args = grpo_config("unused", cpu=True)
+    schedule = checkpoint_steps(config.GRPO_STEPS)
+    state = TrainerState(max_steps=config.GRPO_STEPS, save_steps=args.save_steps, logging_steps=1)
+    saved = []
+    for step in range(1, config.GRPO_STEPS + 1):
+        state.global_step = step
+        control = TrainerControl()
+        control = DefaultFlowCallback().on_step_end(args, state, control) or control
+        control = SaveSchedule(schedule).on_step_end(args, state, control)
+        if control.should_save:
+            saved.append(step)
+    assert saved == schedule
 
 
 def test_three_gpu_batch_arithmetic():
@@ -112,3 +144,21 @@ def test_reward_function():
     assert r == [1.0, 0.0, 0.0]
     assert logged["parsed_answer"] == ["5", "[NONE]", "6"]
     assert logged["accuracy"] == pytest.approx(1 / 3)
+
+
+def test_logged_reward_records_the_step_prompt_ids(tmp_path):
+    from types import SimpleNamespace
+
+    from rl_strategy.training import PromptLog, logged_correctness_reward
+
+    reward = logged_correctness_reward(PromptLog(str(tmp_path)))
+    assert reward.__name__ == "correctness_reward"
+    comps = [[{"role": "assistant", "content": "<answer>5</answer>"}]] * 4
+    # 2 prompts x 2 generations, as TRL passes them: every column repeated per completion
+    assert reward(comps, target=[5, 5, 6, 6], id=[7, 7, 9, 9], trainer_state=SimpleNamespace(global_step=0)) \
+        == [1.0, 1.0, 0.0, 0.0]
+    reward(comps, target=[5] * 4, id=[3, 3, 4, 4], trainer_state=SimpleNamespace(global_step=1))
+    lines = [json.loads(x) for x in open(tmp_path / "prompts_rank0.jsonl")]
+    assert lines == [{"step": 1, "ids": [7, 9]}, {"step": 2, "ids": [3, 4]}]
+    with pytest.raises(RuntimeError, match="'id'"):
+        reward(comps, target=[5] * 4, trainer_state=SimpleNamespace(global_step=2))

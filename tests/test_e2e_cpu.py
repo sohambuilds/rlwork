@@ -20,6 +20,7 @@ from rl_strategy.data import (
     FILTERED_FILE,
     build_experiment,
     interleave_orders,
+    read_jsonl,
     verify_filtered_files,
     write_experiment,
     write_filtered,
@@ -104,8 +105,9 @@ def test_pipeline_runs_end_to_end_on_cpu(tmp_path, monkeypatch):
         train_grpo(rl["A"]["model"], init, os.path.join(d, FILTERED_FILE), os.path.join("runs", "grpo_A"),
                    tokenizer_id=TINY, max_steps=2, cpu=True, require_full_world=False)
 
+    filtered_ids = [r["id"] for r in read_jsonl(os.path.join(d, FILTERED_FILE))]
     ctl = train_sft_control(rl["B"]["model"], init, os.path.join(d, CONTROL_FILE), os.path.join("runs", "sftctl_B"),
-                            tokenizer_id=TINY, max_steps=2, cpu=True,
+                            row_ids=filtered_ids, tokenizer_id=TINY, max_steps=2, cpu=True,
                             expected_start_sha256=rl["B"]["weights_sha256"], **expected)
     assert os.path.exists(os.path.join(ctl, "adapter_model.safetensors"))
     meta_ctl = json.load(open(os.path.join("runs", "sftctl_B", "run_meta.json")))
@@ -114,7 +116,21 @@ def test_pipeline_runs_end_to_end_on_cpu(tmp_path, monkeypatch):
     assert meta_ctl["lora_init_loaded_sha256"] == meta_grpo["lora_init_loaded_sha256"]
     with pytest.raises(RuntimeError, match="not the start recorded"):
         train_sft_control(rl["B"]["model"], init, os.path.join(d, CONTROL_FILE), os.path.join("runs", "x"),
-                          tokenizer_id=TINY, max_steps=2, cpu=True, expected_start_sha256=rl["A"]["weights_sha256"])
+                          row_ids=filtered_ids, tokenizer_id=TINY, max_steps=2, cpu=True,
+                          expected_start_sha256=rl["A"]["weights_sha256"])
+
+    # What verify_runs.py checks: fresh state at train begin, the per-step prompt ids, the checkpoint schedule.
+    # One CPU process: GRPO's generation batch is 8 x 4 completions = 4 prompts per step; the SFT control takes 12.
+    per_step = {"grpo_A": 32 // config.NUM_GENERATIONS, "sftctl_B": config.PROMPTS_PER_STEP}
+    for run, meta in (("grpo_A", meta_grpo), ("sftctl_B", meta_ctl)):
+        begin = json.load(open(os.path.join("runs", run, "train_begin.json")))
+        assert begin["global_step"] == 0 and begin["optimizer_state_entries"] == 0
+        assert begin["scheduler_lr"] and all(x == pytest.approx(meta["lr"]) for x in begin["scheduler_lr"])
+        assert begin["trainable_sha256"] == meta["lora_init_loaded_sha256"]
+        assert meta["save_steps"] == [2] and os.path.isdir(os.path.join("runs", run, "checkpoint-2"))
+        logged = read_jsonl(os.path.join("runs", run, "prompts_rank0.jsonl"))
+        n = per_step[run]
+        assert logged == [{"step": k, "ids": filtered_ids[(k - 1) * n:k * n]} for k in (1, 2)]
 
     # The SFT control has a real gradient, so its adapter must move. (GRPO with a tiny random model gets
     # zero reward and only truncated completions, which are masked, so its update is legitimately zero;

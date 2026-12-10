@@ -111,13 +111,18 @@ GRPO_STEPS = 120
 GRPO_PER_DEVICE_BATCH = 8  # completions per device per micro-step
 GRPO_GRAD_ACCUM = 4
 NUM_GENERATIONS = 8
-GRPO_LR = 1e-5  # PROVISIONAL until the LR calibration below (README section 5b) sets it at the freeze
+GRPO_LR = 1e-5  # calibrated (README section 5b, results/<d>/lr_choice.json); frozen 2026-12-10
 GRPO_BETA = 0.0
 GRPO_EPSILON = 0.2
 GRPO_NUM_ITERATIONS = 1
 GRPO_LOSS_TYPE = "dapo"
 GRPO_SCALE_REWARDS = "none"
+# Checkpoint (= evaluation) schedule of every run: every 5 steps through step 60, where the calibration showed the
+# fast change at 1e-5, then every 10, plus the last step (training.checkpoint_steps). Fixed before any main run.
+SAVE_DENSE_EVERY = 5
+SAVE_DENSE_UNTIL = 60
 SAVE_EVERY = 10
+assert SAVE_DENSE_UNTIL % SAVE_EVERY == 0 and SAVE_EVERY % SAVE_DENSE_EVERY == 0
 
 COMPLETIONS_PER_STEP = NUM_GPUS * GRPO_PER_DEVICE_BATCH * GRPO_GRAD_ACCUM  # 96
 assert COMPLETIONS_PER_STEP % NUM_GENERATIONS == 0
@@ -137,14 +142,16 @@ assert N_RL_POOL % SCREEN_CHUNK == 0 and SCREEN_CHUNK % 2 == 0
 
 # --------------------------------------------------------------------------------------
 # Agree-only SFT control: identical prompts, order, steps, LoRA and optimiser as GRPO; the objective differs (CE on
-# the unique correct answer vs. GRPO) and so does the LR. The same numerical LR does not give CE and GRPO comparable
-# updates (advisor, 2026-12-09), so each method gets its own calibrated LR and the decisive RL-vs-SFT comparison is
-# by learning progress (strategy gap vs unfiltered agree accuracy), not by step. An optional SFT control at GRPO's
-# LR (train_sft.py --lr-matched) is an optimisation-matched control, not the decisive one.
+# the unique correct answer vs. GRPO). The same numerical LR need not give CE and GRPO comparable updates (advisor,
+# 2026-12-09), so each method got its own calibrated LR, and the decisive RL-vs-SFT comparison is by learning progress
+# (strategy change at matched unfiltered agree accuracy, README section 8), not by step. Both calibrations chose 1e-5;
+# at that LR GRPO and SFT happened to give nearly identical reward, accuracy, KL and |dW| trajectories through step 20
+# (an empirical result of this calibration, not a general property). The control is therefore also LR-matched, and
+# train_sft.py --lr-matched is refused.
 # --------------------------------------------------------------------------------------
 CONTROL_STEPS = GRPO_STEPS
 CONTROL_BATCH = PROMPTS_PER_STEP  # one example per prompt, 12 prompts per update
-CONTROL_LR = 1e-5  # PROVISIONAL until the LR calibration below sets it at the freeze
+CONTROL_LR = 1e-5  # calibrated (README section 5b, results/<d>/lr_choice.json); frozen 2026-12-10
 
 # --------------------------------------------------------------------------------------
 # Learning-rate calibration (README section 5b), before the freeze. GRPO and the SFT control from ONE merged start,
@@ -157,10 +164,17 @@ CONTROL_LR = 1e-5  # PROVISIONAL until the LR calibration below sets it at the f
 # --------------------------------------------------------------------------------------
 LR_CAL_GRID = (1e-5, 3e-5, 1e-4)
 LR_CAL_START = "A"
-LR_CAL_STEPS = 20
-LR_CAL_SAVE_EVERY = 5
+LR_CAL_STEPS = 20  # checkpoints at 5, 10, 15, 20 (the schedule above)
 LR_CAL_MIN_GAIN = 0.05
 LR_CAL_MAX_ACC_DROP = 0.02
+
+# --------------------------------------------------------------------------------------
+# Pre-specified RL-vs-SFT comparison (README section 8; fixed 2026-12-10, before any main-run trajectory existed).
+# Strategy change at matched agree accuracy: on the overlap of the accuracy ranges both methods reach, at the midpoints
+# of MATCHED_ACC_LEVELS equal bins, by linear interpolation between adjacent checkpoints; the statistic is the mean
+# GRPO-minus-SFT difference over those levels.
+# --------------------------------------------------------------------------------------
+MATCHED_ACC_LEVELS = 10
 
 # --------------------------------------------------------------------------------------
 # Evaluation defaults

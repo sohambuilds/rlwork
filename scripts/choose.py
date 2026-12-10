@@ -544,7 +544,9 @@ def lr_calibration(difficulty):
                 "dlogp": t["drift"]["mean_delta_logprob"],
                 "disp": (s.get("displacement") or {}).get("effective_fro"),
             }
-        expected = set(range(0, meta["max_steps"] + 1, meta["save_every"]))
+        # calibration runs made before the schedule was recorded (2026-12-10) carry save_every instead
+        saved = meta.get("save_steps") or range(meta["save_every"], meta["max_steps"] + 1, meta["save_every"])
+        expected = {0, *saved}
         if set(steps) != expected:
             raise SystemExit(f"{res_dir}: evaluated steps {sorted(steps)}, expected {sorted(expected)}: run {rerun}")
         steps = dict(sorted(steps.items()))

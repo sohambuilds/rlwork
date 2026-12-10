@@ -8,6 +8,16 @@ never part of the analysis) or "lr_matched" (an SFT control at GRPO's LR, optimi
 
 All optimiser settings are passed explicitly (SFTConfig and GRPOConfig have different defaults).
 
+What every GRPO / SFT-control run records for scripts/verify_runs.py (README section 7):
+  run_meta.json         provenance, the checkpoint schedule, and the hash of the trainable tensors after the trainer was
+                        built (checked equal to the shared init, tensor by tensor)
+  train_begin.json      at train begin, once the optimiser and scheduler exist: global step 0, no optimiser state, the
+                        scheduler at the base LR, and the trainable tensors re-checked against the init
+  prompts_rank<r>.jsonl the prompt ids of each optimiser step as process r actually consumed them (GRPO: from the
+                        reward call of that step's generation batch; SFT: from the token ids of the batch fed to the
+                        model), so the per-step prompt sets can be compared across runs
+  checkpoint-<N>        at exactly checkpoint_steps(max_steps)
+
 Ordering:
   * SFT (warm and control) uses train_sampling_strategy="sequential". In transformers 5.26 the
     Trainer's sampler defaults to RandomSampler; TRL's SFTConfig.shuffle_dataset only controls a
@@ -17,12 +27,14 @@ Ordering:
 """
 
 import glob
+import json
+import math
 import os
 
 import torch
 from datasets import load_dataset
 from peft import LoraConfig, PeftModel
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import AutoModelForCausalLM, AutoTokenizer, TrainerCallback
 from trl import GRPOConfig, GRPOTrainer, SFTConfig, SFTTrainer
 
 from . import config
@@ -98,9 +110,104 @@ def lr_calibration_dir(difficulty: str, method: str, lr: float) -> str:
     return os.path.join("runs", difficulty, "lrcal", f"{method}_lr{lr:.0e}")
 
 
+def checkpoint_steps(max_steps: int) -> list[int]:
+    """The steps a run saves at (and is evaluated at, with step 0): every SAVE_DENSE_EVERY steps through
+    SAVE_DENSE_UNTIL, then every SAVE_EVERY, plus the last step. 120 steps -> 5, 10, ..., 60, 70, ..., 120."""
+    dense = range(config.SAVE_DENSE_EVERY, min(max_steps, config.SAVE_DENSE_UNTIL) + 1, config.SAVE_DENSE_EVERY)
+    sparse = range(config.SAVE_DENSE_UNTIL + config.SAVE_EVERY, max_steps + 1, config.SAVE_EVERY)
+    return sorted(set(dense) | set(sparse) | {max_steps})
+
+
+class SaveSchedule(TrainerCallback):
+    """Save at exactly the scheduled steps. Runs after transformers' DefaultFlowCallback, so it decides."""
+
+    def __init__(self, steps):
+        self.steps = set(steps)
+
+    def on_step_end(self, args, state, control, **kwargs):
+        control.should_save = state.global_step in self.steps
+        return control
+
+
+class FreshStartCheck(TrainerCallback):
+    """At train begin (the optimiser and scheduler exist by then): global step 0, no optimiser state, the scheduler at
+    the base LR, and the trainable tensors still exactly the shared init. Raises otherwise; rank 0 records it.
+    Holds the trainer itself: transformers 5.26 does not hand the optimiser and scheduler to callbacks."""
+
+    def __init__(self, trainer, init_adapter: str, lr: float, output_dir: str):
+        self.trainer, self.init_adapter, self.lr, self.output_dir = trainer, init_adapter, lr, output_dir
+
+    def on_train_begin(self, args, state, control, **kwargs):
+        opt = self.trainer.optimizer
+        inner = getattr(opt, "optimizer", opt)
+        sched = self.trainer.lr_scheduler
+        record = {
+            "global_step": state.global_step,
+            "optimizer_state_entries": sum(1 for v in inner.state.values() if v),
+            "scheduler_lr": None if sched is None else [float(x) for x in sched.get_last_lr()],
+            "trainable_sha256": verify_lora_init(self.trainer.model, self.init_adapter),
+        }
+        lrs = record["scheduler_lr"]
+        if record["global_step"] != 0 or record["optimizer_state_entries"] or not lrs \
+                or not all(math.isclose(x, self.lr, rel_tol=1e-9) for x in lrs):
+            raise RuntimeError(f"not a fresh start: {record}")
+        if rank() == 0:
+            write_json(os.path.join(self.output_dir, "train_begin.json"), record)
+
+
+class PromptLog:
+    """prompts_rank<r>.jsonl: one line per optimiser step, {"step": k, "ids": [...]}, step k counted from 1 like the
+    checkpoints. Truncated when a run starts."""
+
+    def __init__(self, output_dir: str):
+        os.makedirs(output_dir, exist_ok=True)
+        self.path = os.path.join(output_dir, f"prompts_rank{rank()}.jsonl")
+        open(self.path, "w").close()
+
+    def record(self, step: int, ids) -> None:
+        with open(self.path, "a") as f:
+            f.write(json.dumps({"step": step, "ids": list(dict.fromkeys(ids))}) + "\n")
+
+
+def logged_correctness_reward(prompt_log: PromptLog):
+    """correctness_reward that also logs the prompt ids of the generation batch (one call per optimiser step: the
+    generation batch is PROMPTS_PER_STEP prompts x NUM_GENERATIONS, split over the processes)."""
+
+    def reward(completions, target, trainer_state=None, **kwargs):
+        if "id" not in kwargs or trainer_state is None:
+            raise RuntimeError("GRPO rows must carry an 'id' column and TRL must pass trainer_state")
+        prompt_log.record(trainer_state.global_step + 1, kwargs["id"])
+        return correctness_reward(completions, target, **kwargs)
+
+    reward.__name__ = "correctness_reward"  # TRL names the reward metrics after it
+    return reward
+
+
+class LoggedSFTTrainer(SFTTrainer):
+    """SFTTrainer that logs the prompt ids of each optimiser step from the token ids of the batch fed to the model.
+    row_ids[i] is the id of row i of the training file (README section 7: the control file is the filtered set's
+    prompts in the same order). Gradient accumulation is 1, so one training_step is one optimiser step."""
+
+    def __init__(self, *args, prompt_log: PromptLog, row_ids: list, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._prompt_log, self._row_ids, self._row_of = prompt_log, list(row_ids), None
+
+    def training_step(self, model, inputs, *args, **kwargs):
+        if self._row_of is None:
+            seqs = self.train_dataset["input_ids"]
+            if len(seqs) != len(self._row_ids):
+                raise RuntimeError(f"{len(self._row_ids)} row ids for {len(seqs)} training rows")
+            self._row_of = {tuple(s): i for i, s in enumerate(seqs)}
+        ids = []
+        for seq, mask in zip(inputs["input_ids"].tolist(), inputs["attention_mask"].tolist()):
+            row = self._row_of.get(tuple(t for t, m in zip(seq, mask) if m))
+            ids.append(None if row is None else self._row_ids[row])
+        self._prompt_log.record(self.state.global_step + 1, ids)
+        return super().training_step(model, inputs, *args, **kwargs)
+
+
 def sft_control_config(output_dir: str, *, n_procs: int = 1, max_steps: int = config.CONTROL_STEPS,
-                       lr: float = config.CONTROL_LR, save_every: int = config.SAVE_EVERY,
-                       cpu: bool = False) -> SFTConfig:
+                       lr: float = config.CONTROL_LR, cpu: bool = False) -> SFTConfig:
     if config.CONTROL_BATCH % n_procs:
         raise ValueError(f"CONTROL_BATCH={config.CONTROL_BATCH} not divisible by {n_procs} processes")
     return SFTConfig(
@@ -113,14 +220,14 @@ def sft_control_config(output_dir: str, *, n_procs: int = 1, max_steps: int = co
         shuffle_dataset=False,
         train_sampling_strategy="sequential",
         save_strategy="steps",
-        save_steps=save_every,
+        save_steps=config.SAVE_DENSE_EVERY,  # the SaveSchedule callback decides the exact steps
         save_only_model=True,
         ddp_find_unused_parameters=False,
     )
 
 
 def grpo_config(output_dir: str, *, max_steps: int = config.GRPO_STEPS, lr: float = config.GRPO_LR,
-                save_every: int = config.SAVE_EVERY, cpu: bool = False) -> GRPOConfig:
+                cpu: bool = False) -> GRPOConfig:
     return GRPOConfig(
         **_shared_args(output_dir, max_steps=max_steps, lr=lr, cpu=cpu),
         per_device_train_batch_size=config.GRPO_PER_DEVICE_BATCH,
@@ -142,7 +249,7 @@ def grpo_config(output_dir: str, *, max_steps: int = config.GRPO_STEPS, lr: floa
         log_completions=True,
         num_completions_to_print=4,
         save_strategy="steps",
-        save_steps=save_every,
+        save_steps=config.SAVE_DENSE_EVERY,  # the SaveSchedule callback decides the exact steps
         save_only_model=True,
         remove_unused_columns=False,
         ddp_find_unused_parameters=False,
@@ -241,26 +348,31 @@ def _check_purpose(purpose: str) -> None:
         raise ValueError(f"purpose must be one of {PURPOSES}, got {purpose!r}")
 
 
-def train_sft_control(start_model: str, init_adapter: str, dataset_path: str, output_dir: str, *,
+def train_sft_control(start_model: str, init_adapter: str, dataset_path: str, output_dir: str, *, row_ids: list,
                       tokenizer_id: str = config.MODEL_ID, max_steps: int = config.CONTROL_STEPS,
-                      lr: float = config.CONTROL_LR, save_every: int = config.SAVE_EVERY, purpose: str = "main",
-                      cpu: bool = False, expected_start_sha256: str | None = None,
-                      expected_init_sha256: str | None = None) -> str:
+                      lr: float = config.CONTROL_LR, purpose: str = "main", cpu: bool = False,
+                      expected_start_sha256: str | None = None, expected_init_sha256: str | None = None) -> str:
+    """row_ids: the id of each row of dataset_path, for the per-step prompt log."""
     n = world_size()
     _check_purpose(purpose)
     _refuse_existing_checkpoints(output_dir)
     start = _check_start(start_model, init_adapter, expected_start_sha256, expected_init_sha256)
     dataset = load_dataset("json", data_files=dataset_path, split="train")
-    trainer = SFTTrainer(
+    save_steps = checkpoint_steps(max_steps)
+    trainer = LoggedSFTTrainer(
         model=_load_policy(start_model, init_adapter, cpu),
-        args=sft_control_config(output_dir, n_procs=n, max_steps=max_steps, lr=lr, save_every=save_every, cpu=cpu),
+        args=sft_control_config(output_dir, n_procs=n, max_steps=max_steps, lr=lr, cpu=cpu),
         train_dataset=dataset,
         processing_class=_tokenizer(tokenizer_id),
+        callbacks=[SaveSchedule(save_steps)],
+        prompt_log=PromptLog(output_dir),
+        row_ids=row_ids,
     )
+    trainer.add_callback(FreshStartCheck(trainer, init_adapter, lr, output_dir))
     loaded = verify_lora_init(trainer.model, init_adapter)
     _write_meta(output_dir, kind="sft_control", model_id=tokenizer_id, **start, start_adapter=start["lora_init"],
                 lora_init_loaded_sha256=loaded, optimizer_state="fresh", dataset=dataset_path,
-                dataset_sha256=sha256_file(dataset_path), max_steps=max_steps, lr=lr, save_every=save_every,
+                dataset_sha256=sha256_file(dataset_path), max_steps=max_steps, lr=lr, save_steps=save_steps,
                 purpose=purpose, world_size=n)
     trainer.train()
     final = os.path.join(output_dir, "final")
@@ -272,9 +384,8 @@ def train_sft_control(start_model: str, init_adapter: str, dataset_path: str, ou
 
 def train_grpo(start_model: str, init_adapter: str, dataset_path: str, output_dir: str, *,
                tokenizer_id: str = config.MODEL_ID, max_steps: int = config.GRPO_STEPS, lr: float = config.GRPO_LR,
-               save_every: int = config.SAVE_EVERY, purpose: str = "main", cpu: bool = False,
-               require_full_world: bool = True, expected_start_sha256: str | None = None,
-               expected_init_sha256: str | None = None) -> str:
+               purpose: str = "main", cpu: bool = False, require_full_world: bool = True,
+               expected_start_sha256: str | None = None, expected_init_sha256: str | None = None) -> str:
     n = world_size()
     _check_purpose(purpose)
     if purpose == "lr_matched":
@@ -287,17 +398,20 @@ def train_grpo(start_model: str, init_adapter: str, dataset_path: str, output_di
     _refuse_existing_checkpoints(output_dir)
     start = _check_start(start_model, init_adapter, expected_start_sha256, expected_init_sha256)
     dataset = load_dataset("json", data_files=dataset_path, split="train")
+    save_steps = checkpoint_steps(max_steps)
     trainer = GRPOTrainer(
         model=_load_policy(start_model, init_adapter, cpu),
-        args=grpo_config(output_dir, max_steps=max_steps, lr=lr, save_every=save_every, cpu=cpu),
-        reward_funcs=correctness_reward,
+        args=grpo_config(output_dir, max_steps=max_steps, lr=lr, cpu=cpu),
+        reward_funcs=logged_correctness_reward(PromptLog(output_dir)),
         train_dataset=dataset,
         processing_class=_tokenizer(tokenizer_id),
+        callbacks=[SaveSchedule(save_steps)],
     )
+    trainer.add_callback(FreshStartCheck(trainer, init_adapter, lr, output_dir))
     loaded = verify_lora_init(trainer.model, init_adapter)
     _write_meta(output_dir, kind="grpo", model_id=tokenizer_id, **start, start_adapter=start["lora_init"],
                 lora_init_loaded_sha256=loaded, optimizer_state="fresh", dataset=dataset_path,
-                dataset_sha256=sha256_file(dataset_path), max_steps=max_steps, lr=lr, save_every=save_every,
+                dataset_sha256=sha256_file(dataset_path), max_steps=max_steps, lr=lr, save_steps=save_steps,
                 purpose=purpose, world_size=n)
     trainer.train()
     final = os.path.join(output_dir, "final")

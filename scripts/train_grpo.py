@@ -6,11 +6,12 @@ all 3 GPUs.
 
 --start A|B reads the gated merged start and the LoRA init from results/<d>/rl_starts.json (README section 2c).
 The init is checked byte-identical in memory, the optimiser state is fresh, and an output dir that already holds
-checkpoints is refused. Memory smoke test (2 optimiser steps, same configuration):
+checkpoints is refused. Checkpoints follow training.checkpoint_steps; each step's prompt ids are logged
+(scripts/verify_runs.py checks them). Memory smoke test (2 optimiser steps, same configuration):
     ... --start A --output runs/L3/smoke_grpo --max-steps 2
 
 LR calibration (README section 5b): config.LR_CAL_STEPS steps from start config.LR_CAL_START at the given LR,
-checkpoints every config.LR_CAL_SAVE_EVERY steps, written to runs/<d>/lrcal/grpo_lr<LR>:
+written to runs/<d>/lrcal/grpo_lr<LR>:
     ... --difficulty L3 --calibrate-lr 3e-5
 """
 
@@ -37,22 +38,20 @@ def main():
         if args.start or args.output or args.max_steps:
             parser.error("--calibrate-lr fixes the start (config.LR_CAL_START), steps and output dir")
         side, lr, purpose = config.LR_CAL_START, args.calibrate_lr, "lr_calibration"
-        output, max_steps, save_every = (lr_calibration_dir(args.difficulty, "grpo", lr), config.LR_CAL_STEPS,
-                                         config.LR_CAL_SAVE_EVERY)
+        output, max_steps = lr_calibration_dir(args.difficulty, "grpo", lr), config.LR_CAL_STEPS
     else:
         if not args.start or not args.output:
             parser.error("--start A|B and --output are required")
         side, lr, purpose = args.start, config.GRPO_LR, "main"
-        output, max_steps, save_every = args.output, args.max_steps or config.GRPO_STEPS, config.SAVE_EVERY
+        output, max_steps = args.output, args.max_steps or config.GRPO_STEPS
 
     dataset = os.path.join("data", args.difficulty, FILTERED_FILE)
     if not os.path.exists(dataset):
         parser.error(f"{dataset} missing: run screen.py select first")
     rl = load_rl_starts(args.difficulty)
     start, init = rl[side], rl["lora_init"]
-    final = train_grpo(start["model"], init["path"], dataset, output, max_steps=max_steps, lr=lr,
-                       save_every=save_every, purpose=purpose, expected_start_sha256=start["weights_sha256"],
-                       expected_init_sha256=init["sha256"])
+    final = train_grpo(start["model"], init["path"], dataset, output, max_steps=max_steps, lr=lr, purpose=purpose,
+                       expected_start_sha256=start["weights_sha256"], expected_init_sha256=init["sha256"])
     print("saved", final)
 
 

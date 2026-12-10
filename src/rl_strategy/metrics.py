@@ -236,3 +236,33 @@ def is_monotone(xs: list[float]) -> bool:
     inc = all(b >= a for a, b in zip(xs, xs[1:]))
     dec = all(b <= a for a, b in zip(xs, xs[1:]))
     return inc or dec
+
+
+def matched_levels(lo: float, hi: float, n: int) -> list[float]:
+    """The midpoints of n equal bins of [lo, hi]."""
+    return [lo + (k + 0.5) * (hi - lo) / n for k in range(n)]
+
+
+def matched_difference(path_a: tuple[list, list], path_b: tuple[list, list], n_levels: int) -> dict | None:
+    """Compare two trajectories at matched x (the pre-specified comparison, README section 8).
+
+    Each path is (xs, ys) ordered by training step: x = agree accuracy, y = strategy change since step 0.
+    Matching is restricted to the overlap of the x ranges both paths visit; y is read at the midpoints of n_levels
+    equal bins of the overlap by linear interpolation between adjacent checkpoints (first crossing when x is not
+    monotone). Statistic: the mean over the levels of y_a - y_b.
+    """
+    (xa, ya), (xb, yb) = path_a, path_b
+    if not xa or not xb:
+        return None
+    lo, hi = max(min(xa), min(xb)), min(max(xa), max(xb))
+    out = {"overlap": [lo, hi] if lo < hi else None, "monotone": [is_monotone(xa), is_monotone(xb)],
+           "levels": [], "mean_difference": None}
+    if lo >= hi:
+        return out
+    for x in matched_levels(lo, hi, n_levels):
+        a, b = interpolate_at(xa, ya, x), interpolate_at(xb, yb, x)
+        out["levels"].append({"x": x, "a": a, "b": b, "difference": None if None in (a, b) else a - b})
+    diffs = [lv["difference"] for lv in out["levels"]]
+    if None not in diffs:
+        out["mean_difference"] = sum(diffs) / len(diffs)
+    return out

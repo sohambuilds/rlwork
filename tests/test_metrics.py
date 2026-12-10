@@ -9,6 +9,8 @@ from rl_strategy.metrics import (
     gap_series,
     interpolate_at,
     is_monotone,
+    matched_difference,
+    matched_levels,
     sigmoid,
     summarize_agree,
     summarize_conflict,
@@ -130,3 +132,21 @@ def test_interpolation_at_matched_competence():
     assert interpolate_at(xs, ys, 0.60) == pytest.approx(0.60)
     assert interpolate_at(xs, ys, 0.70) is None
     assert is_monotone(xs) and not is_monotone([0.4, 0.6, 0.5])
+
+
+def test_matched_difference_is_the_prespecified_statistic():
+    assert matched_levels(0.4, 0.6, 4) == pytest.approx([0.425, 0.475, 0.525, 0.575])
+    # a: y = 2(x - 0.4) on 0.4..0.8; b: y = 0 on 0.4..0.6 -> overlap 0.4..0.6, mean over the midpoints = 2 * 0.1
+    a = ([0.4, 0.6, 0.8], [0.0, 0.4, 0.8])
+    b = ([0.4, 0.5, 0.6], [0.0, 0.0, 0.0])
+    out = matched_difference(a, b, 4)
+    assert out["overlap"] == pytest.approx([0.4, 0.6]) and out["monotone"] == [True, True]
+    assert [lv["difference"] for lv in out["levels"]] == pytest.approx([0.05, 0.15, 0.25, 0.35])
+    assert out["mean_difference"] == pytest.approx(0.2)
+    # non-monotone accuracy: the first crossing of each level is used (0.5 is crossed on the way up at y = 1)
+    c = ([0.4, 0.6, 0.5, 0.7], [0.0, 2.0, 9.0, 9.0])
+    assert matched_difference(c, b, 1)["levels"][0]["a"] == pytest.approx(1.0)
+    assert matched_difference(c, b, 1)["monotone"] == [False, True]
+    # ranges that do not overlap: no comparison
+    none = matched_difference(([0.7, 0.8], [0, 1]), b, 4)
+    assert none["overlap"] is None and none["mean_difference"] is None and none["levels"] == []

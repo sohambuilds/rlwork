@@ -5,17 +5,31 @@
 Inputs   results/<d>/runs/{grpo_A,grpo_B,sftctl_A,sftctl_B}/step_*.json   (evaluate.py --run-dir)
          optional results/<d>/runs/sftctl_lrmatched_{A,B}                  (SFT control at GRPO's LR)
          runs/<d>/<run>/checkpoint-*/trainer_state.json                    (training logs)
+         results/<d>/runs_verified.json (verify_runs.py), results/<d>/manifest.json (frozen data hashes)
 Outputs  plots/<d>/*.png, results/<d>/analysis.json (the table view of every plotted number)
 
+Refuses runs that failed verify_runs.py, evaluations on other data files than the frozen ones, and a run with any
+scheduled checkpoint not evaluated: every checkpoint is analysed, none is selected.
+
 Strategy readouts on the fixed conflict set:
-    primary    m = mean log p(KITE answer) - log p(LAMP answer), teacher-forced (does not depend on the
-               model getting the arithmetic right on a sampled answer)
-    secondary  S = order-balanced sampled P(KITE | classifiable)
+    primary    m = mean log p(KITE answer) - log p(LAMP answer), teacher-forced (low-noise, continuous; does not
+               depend on the model getting the arithmetic right on a sampled answer)
+    secondary  S = order-balanced sampled P(KITE | classifiable) (behavioural), always shown with the two
+               order-conditional rates r_KF, r_LF and P_pos, so a positional strategy cannot pass as S ~ 0.5
 For each readout X:  Delta_X(t) = X_A(t) - X_B(t),  amplification_X(t) = Delta_X(t) - Delta_X(0).
-GRPO and the SFT control train at their own calibrated LRs (README section 5b), so the DECISIVE RL-vs-SFT comparison
-is Delta_X against learning progress, i.e. agree accuracy on the UNFILTERED agree set (matched competence); against
-step and against LoRA effective-weight displacement it is descriptive. The optional SFT control at GRPO's LR is
-optimisation-matched and reported separately.
+
+Official step-0 values: the step_0 evaluation of each run, i.e. the merged start reloaded from disk (weights sha256
+checked) with the zero fresh LoRA. The step-0 models of GRPO and SFT from the same start are identical; a difference
+between their step-0 evaluations is flagged.
+
+PRE-SPECIFIED PRIMARY COMPARISON (README section 8, fixed 2026-12-10 before any main-run trajectory existed):
+amplification of the A/B margin gap, GRPO minus SFT control, at matched competence = the mean of the A- and B-start
+UNFILTERED agree accuracies at the same step; restricted to the competence range both methods reach; read at the
+midpoints of config.MATCHED_ACC_LEVELS equal bins of that range by linear interpolation between adjacent checkpoints
+(first crossing if competence is not monotone); statistic = the mean GRPO-minus-SFT difference over the levels.
+Secondary: the same for S, and per start (the change of X_A and of X_B since step 0 at matched accuracy of that
+start). Step-matched curves (including step 120) and displacement-matched curves are descriptive. Single seed per
+run: no significance test. The optional SFT control at GRPO's LR is optimisation-matched and reported separately.
 """
 
 import argparse
@@ -30,8 +44,12 @@ import matplotlib.pyplot as plt  # noqa: E402
 from matplotlib import patheffects  # noqa: E402
 from matplotlib.transforms import offset_copy  # noqa: E402
 
-from rl_strategy.metrics import gap_series, interpolate_at, is_monotone  # noqa: E402
+from rl_strategy import config  # noqa: E402
+from rl_strategy.data import FILTERED_FILE  # noqa: E402
+from rl_strategy.metrics import gap_series, matched_difference  # noqa: E402
 from rl_strategy.provenance import read_json, write_json  # noqa: E402
+
+EVAL_FILES = ("conflict_eval.jsonl", "agree_eval.jsonl", FILTERED_FILE)  # must be the frozen ones (manifest)
 
 # Reference palette (dataviz skill): categorical slots 1-2, validated light-mode pair.
 COLOR = {"A": "#257de0", "B": "#f47230"}
@@ -69,12 +87,18 @@ plt.rcParams.update({
 
 
 # ----------------------------------------------------------------------------------------
-def load_trajectory(difficulty, run):
+def load_trajectory(difficulty, run, frozen_data):
+    """{step: readouts}; every evaluation must have read the frozen data files (manifest data hashes)."""
     out = {}
     for path in glob.glob(os.path.join("results", difficulty, "runs", run, "step_*.json")):
         if not re.fullmatch(r"step_\d+\.json", os.path.basename(path)):
             continue
         s = read_json(path)
+        used = s.get("data_sha256") or {}
+        stale = [f for f in EVAL_FILES if used.get(f) != frozen_data.get(f)]
+        if stale:
+            raise SystemExit(f"{path} was not evaluated on the frozen {stale} (results/{difficulty}/manifest.json); "
+                             "re-evaluate with evaluate.py --tasks conflict agree logprob train_reward drift")
         t = s["tasks"]
         c, a = t.get("conflict", {}), t.get("agree", {})
         lp = t.get("logprob", {})
@@ -87,6 +111,7 @@ def load_trajectory(difficulty, run):
             "q": lp.get("conflict", {}).get("mean_q"),
             "agree_lp": lp.get("agree", {}).get("mean_logprob_total"),
             "train_reward": t.get("train_reward", {}).get("mean_reward"),
+            "zero_std": t.get("train_reward", {}).get("zero_std_by_group_size", {}).get(str(config.NUM_GENERATIONS)),
             "kl": t.get("drift", {}).get("mean_kl"),
             "disp": (s.get("displacement") or {}).get("effective_fro"),
         }
@@ -311,32 +336,73 @@ def gap_rows(ta, tb, key):
     return rows
 
 
+def _path(points):
+    pts = [(x, y) for x, y in points if x is not None and y is not None]
+    return [p[0] for p in pts], [p[1] for p in pts]
+
+
+def _relabel(res, other):
+    """metrics.matched_difference output with GRPO / SFT names."""
+    if res is None:
+        return None
+    return {"overlap": res["overlap"], "monotone": {"grpo": res["monotone"][0], other: res["monotone"][1]},
+            "levels": [{"competence": lv["x"], "change_grpo": lv["a"], "change_sft": lv["b"],
+                        "grpo_minus_sft": lv["difference"]} for lv in res["levels"]],
+            "mean_grpo_minus_sft": res["mean_difference"]}
+
+
 def matched_competence(gaps, other="sftctl"):
-    """GRPO vs `other` at matched unfiltered agree accuracy (the decisive comparison for other = sftctl)."""
+    """The pre-specified comparison (module docstring): amplification of the A/B gap, GRPO vs `other`, at matched
+    competence. Decisive for other = sftctl."""
     if not {"grpo", other} <= set(gaps):
         return None
-    paths = {}
-    for m in ("grpo", other):
-        pts = [(r["competence"], r["delta"]) for r in gaps[m] if r["competence"] is not None]
-        paths[m] = ([p[0] for p in pts], [p[1] for p in pts])
-    if not all(paths[m][0] for m in paths):
-        return None
-    lo = max(min(paths[m][0]) for m in paths)
-    hi = min(max(paths[m][0]) for m in paths)
-    out = {"overlap": [lo, hi] if lo < hi else None,
-           "monotone": {m: is_monotone(paths[m][0]) for m in paths}, "points": []}
-    if lo < hi:
-        for frac in (0.0, 0.5, 1.0):
-            c = lo + frac * (hi - lo)
-            dg = interpolate_at(*paths["grpo"], c)
-            ds = interpolate_at(*paths[other], c)
-            out["points"].append({"competence": c, "delta_grpo": dg, "delta_sft": ds,
-                                  "grpo_minus_sft": None if None in (dg, ds) else dg - ds})
+    paths = [_path((r["competence"], r["amplification"]) for r in gaps[m]) for m in ("grpo", other)]
+    return _relabel(matched_difference(*paths, config.MATCHED_ACC_LEVELS), other)
+
+
+def per_start_matched(trajs, key, other="sftctl"):
+    """Secondary: for each start, the change of the readout since step 0, GRPO vs `other`, at matched agree accuracy
+    of that start."""
+    out = {}
+    for start in ("A", "B"):
+        g, o = trajs.get(("grpo", start)), trajs.get((other, start))
+        if not g or not o or g[0][key] is None or o[0][key] is None:
+            continue
+        paths = [_path((v["acc"], None if v[key] is None else v[key] - tr[0][key]) for v in tr.values())
+                 for tr in (g, o)]
+        out[start] = _relabel(matched_difference(*paths, config.MATCHED_ACC_LEVELS), other)
     return out
+
+
+STEP0_KEYS = (("S", "S"), ("P_pos", "P_pos"), ("r_kf", "r_KF"), ("r_lf", "r_LF"), ("margin", "m"),
+              ("acc", "agree_acc"), ("agree_parse", "agree_parse"), ("parse", "conflict_parse"),
+              ("train_reward", "train_reward"), ("zero_std", "zero_std@8"))
+
+
+def step0_values(trajs):
+    """The official step-0 values per start (from GRPO's step_0) and any run whose step 0 differs from them."""
+    values, differ = {}, []
+    for start in ("A", "B"):
+        ref = trajs[("grpo", start)][0]
+        values[start] = {name: ref.get(key) for key, name in STEP0_KEYS}
+        for m in METHODS[1:]:
+            tr = trajs.get((m, start))
+            if not tr:
+                continue
+            bad = [name for key, name in STEP0_KEYS
+                   if (tr[0].get(key) is None) != (ref.get(key) is None)
+                   or (ref.get(key) is not None and abs(tr[0][key] - ref[key]) > 1e-9)]
+            if bad:
+                differ.append(f"{run_name(m, start)} vs grpo_{start}: {bad}")
+    return values, differ
 
 
 def fmt(x, nd=3):
     return "   -  " if x is None else f"{x:.{nd}f}"
+
+
+def sgn(x):
+    return "   -  " if x is None else f"{x:+.3f}"
 
 
 def summarize(rows):
@@ -381,16 +447,40 @@ def main():
     args = parser.parse_args()
     d = args.difficulty
 
-    trajs = {(m, s): load_trajectory(d, run_name(m, s)) for m, s in RUNS}
+    verified_path = os.path.join("results", d, "runs_verified.json")
+    verified = read_json(verified_path) if os.path.exists(verified_path) else {}
+    if not verified.get("passed"):
+        raise SystemExit(f"{verified_path}: the runs are not verified; run verify_runs.py first (README section 7)")
+    manifest_path = os.path.join("results", d, "manifest.json")
+    if not os.path.exists(manifest_path):
+        raise SystemExit(f"{manifest_path} missing (write_manifest.py, README section 6)")
+    frozen_data = read_json(manifest_path)["data_sha256"]
+
+    trajs = {(m, s): load_trajectory(d, run_name(m, s), frozen_data) for m, s in RUNS}
     trajs = {k: v for k, v in trajs.items() if v}
     logs = {(m, s): load_train_log(d, run_name(m, s)) for m, s in RUNS}
     if ("grpo", "A") not in trajs or ("grpo", "B") not in trajs:
         raise SystemExit("need results/<d>/runs/grpo_A and grpo_B (evaluate.py --run-dir)")
-    for run, tr in trajs.items():
+    for (m, s), tr in trajs.items():
+        run = run_name(m, s)
+        if run not in verified["runs"]:
+            raise SystemExit(f"{run} is not among the runs verify_runs.py checked; rerun it")
+        expected = verified["runs"][run]["steps"]
+        if sorted(tr) != expected:
+            raise SystemExit(f"{run}: evaluated steps {sorted(tr)}, scheduled {expected}. Every scheduled checkpoint "
+                             "is analysed (none is selected): evaluate the missing ones")
         # The margin is teacher-forced and always defined; S can be undefined later (nothing classifiable).
-        if 0 not in tr or any(v["margin"] is None for v in tr.values()) or tr[0]["S"] is None:
-            raise SystemExit(f"{run}: step 0 or the log-prob margin is missing; "
-                             "evaluate with --tasks conflict agree logprob train_reward")
+        if any(v["margin"] is None for v in tr.values()) or tr[0]["S"] is None:
+            raise SystemExit(f"{run}: the step-0 S or the log-prob margin is missing; "
+                             "evaluate with --tasks conflict agree logprob train_reward drift")
+
+    step0, step0_differ = step0_values(trajs)
+    print("Official step-0 values: the merged starts reloaded from disk with the zero fresh LoRA (step_0 of GRPO)")
+    print("start " + " ".join(f"{name:>14}" for _, name in STEP0_KEYS))
+    for start, vals in step0.items():
+        print(f"{start:<5} " + " ".join(f"{fmt(vals[name]):>14}" for _, name in STEP0_KEYS))
+    for line in step0_differ:
+        print(f"WARNING: step 0 differs between methods from the same start (identical models): {line}")
 
     gaps = {key: {} for key, _, _ in READOUTS}
     for key, _, _ in READOUTS:
@@ -417,27 +507,39 @@ def main():
     summary = {key: {m: summarize(rows) for m, rows in gaps[key].items()} for key, _, _ in READOUTS}
     mc = {key: matched_competence(gaps[key]) for key, _, _ in READOUTS}
     mc_lr = {key: matched_competence(gaps[key], "sftlr") for key, _, _ in READOUTS}
+    per_start = {key: per_start_matched(trajs, key) for key, _, _ in READOUTS}
 
-    print("\nSummary (pilot heuristics, not statistical tests)")
+    print(f"\nPRE-SPECIFIED COMPARISON (README section 8): strategy change at matched agree accuracy, read at "
+          f"{config.MATCHED_ACC_LEVELS} accuracy levels across the overlap of the two methods; single seed, no test")
+    for key, short, _ in READOUTS:
+        role = "PRIMARY" if key == READOUTS[0][0] else "secondary"
+        for other, c, what in (("sftctl", mc[key], "decisive"), ("sftlr", mc_lr[key], "optimisation-matched")):
+            if c is None:
+                continue
+            vs = f"{role} delta{short} amplification, GRPO vs {METHOD_LABEL[other]} ({what})"
+            if c["overlap"] is None:
+                print(f"  {vs}: the agree-accuracy ranges do not overlap, so there is no matched comparison; "
+                      "only the descriptive step and displacement views remain")
+                continue
+            print(f"  {vs}: mean GRPO-SFT {sgn(c['mean_grpo_minus_sft'])} over accuracy "
+                  f"{c['overlap'][0]:.3f}-{c['overlap'][1]:.3f} (monotone: {c['monotone']})")
+            for lv in c["levels"]:
+                print(f"      acc {lv['competence']:.3f}: GRPO {sgn(lv['change_grpo'])}  SFT {sgn(lv['change_sft'])}"
+                      f"  GRPO-SFT {sgn(lv['grpo_minus_sft'])}")
+    print("  secondary, per start: change since step 0 at matched agree accuracy of that start, mean GRPO-SFT")
+    for key, short, _ in READOUTS:
+        for start, c in per_start[key].items():
+            span = ("no overlap" if c["overlap"] is None
+                    else f"{sgn(c['mean_grpo_minus_sft'])} over accuracy {c['overlap'][0]:.3f}-{c['overlap'][1]:.3f}")
+            print(f"    {short}_{start}: {span}")
+
+    print("\nStep-matched view (descriptive; step 120 is not the headline)")
     for key, short, _ in READOUTS:
         print(f"  {'primary' if key == READOUTS[0][0] else 'secondary'} readout: delta{short} = {short}_A - {short}_B")
         for m, s in summary[key].items():
             print(f"    {METHOD_LABEL[m]:<12} delta{short} {s['delta_0']:+.3f} -> {s['delta_final']:+.3f} "
                   f"(amplification {s['amplification_final']:+.3f}); agree accuracy "
                   f"{fmt(s['competence_0'])} -> {fmt(s['competence_final'])}; " + "; ".join(flags_for(key, s)))
-        for other, c, what in (("sftctl", mc[key], "decisive"), ("sftlr", mc_lr[key], "optimisation-matched")):
-            if c is None:
-                continue
-            vs = f"GRPO vs {METHOD_LABEL[other]} ({what})"
-            if c["overlap"] is None:
-                print(f"    matched competence, {vs}: the agree-accuracy ranges do not overlap, so there is no "
-                      "matched-competence comparison; report the step and displacement views")
-                continue
-            print(f"    matched competence, {vs}: overlap {c['overlap'][0]:.3f}-{c['overlap'][1]:.3f} "
-                  f"(monotone: {c['monotone']})")
-            for p in c["points"]:
-                print(f"      acc {p['competence']:.3f}: delta{short} GRPO {fmt(p['delta_grpo'])}  "
-                      f"SFT {fmt(p['delta_sft'])}  GRPO-SFT {fmt(p['grpo_minus_sft'])}")
 
     out_dir = os.path.join("plots", d)
     os.makedirs(out_dir, exist_ok=True)
@@ -461,7 +563,11 @@ def main():
         "difficulty": d,
         "primary_readout": READOUTS[0][0],
         "trajectories": {f"{m}_{s}": {str(k): v for k, v in tr.items()} for (m, s), tr in trajs.items()},
-        "gaps": gaps, "summary": summary, "matched_competence": mc, "matched_competence_lr_matched": mc_lr,
+        "step0": step0, "step0_differ": step0_differ,
+        "prespecified": {"matched_acc_levels": config.MATCHED_ACC_LEVELS, "primary": "margin gap amplification, "
+                         "GRPO minus SFT control, mean over matched competence levels"},
+        "matched_competence": mc, "matched_competence_per_start": per_start,
+        "matched_competence_lr_matched": mc_lr, "gaps": gaps, "summary": summary,
     })
     print(f"\nwrote plots/{d}/*.png and results/{d}/analysis.json")
 

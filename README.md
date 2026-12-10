@@ -55,7 +55,7 @@ src/rl_strategy/   config (frozen constants + gates) · task · data · screenin
                    starts (merged start models + the shared fresh LoRA) · training · provenance
                    evaluation (resident base models: the hub model or merged starts; swapped LoRA adapters)
 scripts/           check_env · make_data · evaluate · choose · interpolate · merge_starts · screen · train_sft
-                   train_grpo · write_manifest · analyze · inspect_samples · sft_grid.sh
+                   train_grpo · write_manifest · verify_runs · analyze · inspect_samples · sft_grid.sh
 tests/             CPU tests; `-m network` needs the HF Hub; `-m slow` is the tiny-model end-to-end run
 data/ runs/ results/ plots/   generated (git-ignored); results/L3/manifest.json records hashes + commit
 ```
@@ -305,7 +305,7 @@ produce a meaningful optimisation trajectory: that is §5b.
 
 ## 5b. Learning-rate calibration (strategy-blind)
 
-With a fresh LoRA (B = 0) the warm-start LR argument no longer holds, and the same numerical LR does not give CE and
+With a fresh LoRA (B = 0) the warm-start LR argument no longer holds, and the same numerical LR need not give CE and
 GRPO comparable updates. So GRPO and the SFT control each get their own LR from a short calibration from **one**
 merged start (`LR_CAL_START = "A"`), with the real filtered data and batch configuration: `LR_CAL_STEPS = 20`
 steps at each LR of `LR_CAL_GRID = (1e-5, 3e-5, 1e-4)`, checkpoints every 5 steps. This is optimiser calibration,
@@ -355,6 +355,13 @@ clear, stable learning**:
 If no LR passes, report it; don't extend the grid on your own. At the freeze I set `GRPO_LR` and `CONTROL_LR` from
 `lr_choice.json`, and `write_manifest.py` refuses LRs that differ from it.
 
+**Result (2026-12-10): 1e-5 for both methods.** At 1e-5, reward on the not-yet-trained prompts rose 0.535 → 0.712
+(GRPO) and 0.535 → 0.706 (SFT) by step 20, agree accuracy 0.413 → 0.552 / 0.548, all parse rates ≥ 0.99. At 3e-5,
+GRPO reached 0.74 zero-variance 8-sample groups and entropy 0.26 → 0.04 by step 20, so most of a 120-step run would
+have had almost no GRPO signal. At 1e-5 GRPO and SFT gave nearly identical reward, accuracy, KL and ‖ΔW‖ trajectories
+through step 20. That is an empirical result of this calibration, not a general property of the optimiser. The SFT
+control is therefore also LR-matched, and `--lr-matched` is refused. No further LR tuning.
+
 ## 6. Freeze
 
 Send me the `choose.py blend`, `merge_starts.py`, `choose.py merged`, `screen.py select`,
@@ -364,11 +371,29 @@ Send me the `choose.py blend`, `merge_starts.py`, `choose.py merged`, `screen.py
 uv run python scripts/write_manifest.py --difficulty L3   # refuses uncommitted changes, unchecked data, changed starts or a failed launch gate
 ```
 
+Frozen from here on (commit "frozen configuration", 2026-12-10), so nothing in the main runs can influence it:
+* **LRs**: `GRPO_LR = CONTROL_LR = 1e-5` (§5b).
+* **Data**: the manifest hashes every `data/L3/*.jsonl`: the conflict set, the unfiltered agree set, the filtered
+  training set and the SFT-control file. `analyze.py` refuses any evaluation that read other files. No example,
+  difficulty or filtering choice is revisited after this point.
+* **Out-of-sample launch gate**: it was evaluated on the frozen set with a seed not used for screening
+  (`SEED + 104` vs screening `SEED + 201/202`), under both starts, and passed (§4). Its samples never re-filter
+  individual prompts.
+* **Checkpoint schedule**: every 5 steps through step 60, then every 10, through 120 (`training.checkpoint_steps`).
+  Every checkpoint is evaluated and analysed; none is selected.
+* **The RL-vs-SFT comparison** (§8, `MATCHED_ACC_LEVELS`), specified before any main-run trajectory exists.
+
 ## 7. Matched runs
 
 Every run loads its merged start (`--start A|B`, from `rl_starts.json`) and the same fresh LoRA. Before the
 first step it checks the start's weights hash and that the trainable tensors equal the shared init byte for
-byte. It records both checks in `run_meta.json`.
+byte. It records both checks in `run_meta.json`. Each run also records, for `verify_runs.py`:
+* `train_begin.json`: once the optimiser and scheduler exist, global step 0, no optimiser state, the scheduler at
+  the base LR, and the trainable tensors re-checked against the init (the run stops if any of these fails);
+* `prompts_rank<r>.jsonl`: the prompt ids each optimiser step actually consumed on each process. GRPO logs them from
+  the reward call of the step's generation batch, the SFT control from the token ids of the batch fed to the model.
+  So batching and gradient accumulation can't quietly make the four runs see different prompts at a step;
+* a checkpoint at exactly the scheduled steps (18 checkpoints + step 0).
 
 ```bash
 # GRPO: all 3 GPUs, one run at a time; identical except --start/--output
@@ -378,25 +403,31 @@ CUDA_VISIBLE_DEVICES=0,1,2 uv run torchrun --standalone --nproc_per_node=3 scrip
 
 ```bash
 # Agree-only SFT controls: the same 1440 filtered prompts, same order, 12 prompts/step, 120 steps, LoRA, optimiser;
-# their own calibrated LR (CONTROL_LR)
+# their own calibrated LR (CONTROL_LR, = GRPO_LR here)
 CUDA_VISIBLE_DEVICES=0 uv run python scripts/train_sft.py --mode control --difficulty L3 --start A --output runs/L3/sftctl_A > runs/L3/sftctl_A.log 2>&1 &
 CUDA_VISIBLE_DEVICES=1 uv run python scripts/train_sft.py --mode control --difficulty L3 --start B --output runs/L3/sftctl_B > runs/L3/sftctl_B.log 2>&1 &
 wait
 ```
 
-Optional, cheap, and only if the calibration gave the two methods different LRs: the SFT control at GRPO's LR.
-It is an optimisation-matched control, not the decisive comparison.
+(The optional SFT control at GRPO's LR, `--lr-matched`, only exists when the calibrated LRs differ. They don't.)
+
+Then verify the four runs, before evaluating anything:
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 uv run python scripts/train_sft.py --mode control --difficulty L3 --start A --lr-matched --output runs/L3/sftctl_lrmatched_A > runs/L3/sftctl_lrmatched_A.log 2>&1 &
-CUDA_VISIBLE_DEVICES=1 uv run python scripts/train_sft.py --mode control --difficulty L3 --start B --lr-matched --output runs/L3/sftctl_lrmatched_B > runs/L3/sftctl_lrmatched_B.log 2>&1 &
-wait
+uv run python scripts/verify_runs.py --difficulty L3   # writes results/L3/runs_verified.json; analyze.py requires it
 ```
+
+It checks every run against the manifest: frozen commit on a clean tree, gated start, frozen LR, steps, data
+and checkpoint schedule. It checks that all four trained the byte-identical fresh LoRA from a fresh optimiser.
+And it checks that at every step k all four consumed rows 12(k−1)…12k−1 of the filtered set, each exactly
+once. It prints the prompt ids of the first steps of every run. If it fails, stop and report.
 
 What to watch in the GRPO logs: `reward`, `frac_reward_zero_std`, `entropy`, `grad_norm`,
 `accuracy`, `parse_rate`. After the launch gate, `frac_reward_zero_std` should start near or below 0.5
 and rise as prompts get solved. If it is above 0.7 for the first ~10 steps, stop and report. Something
-disagrees with the confirmation.
+disagrees with the confirmation. The calibration predicts it will climb past 0.5 somewhere around the middle of
+the run while the SFT control keeps a CE gradient on every prompt. That is expected, and one reason step 120 is not
+the headline comparison.
 
 ## 8. Evaluate trajectories + analyse
 
@@ -407,15 +438,18 @@ CUDA_VISIBLE_DEVICES=2 uv run python scripts/evaluate.py --difficulty L3 --run-d
 wait
 ```
 
-(If you ran the LR-matched controls, add `runs/L3/sftctl_lrmatched_A runs/L3/sftctl_lrmatched_B` to each `--run-dir`.)
+That is 4 runs × 19 models (step 0 + 18 checkpoints), about 25 per GPU. Expect about two hours.
 
 ```bash
 uv run python scripts/analyze.py --difficulty L3
 ```
 
-Each trajectory includes step 0 (the merged start with the fresh LoRA, whose update is exactly zero, from
-`run_meta.json`) and every checkpoint (10…120). Displacement is the LoRA ΔW from that step 0.
-Three things are measured separately:
+Each trajectory includes step 0 and every scheduled checkpoint (5, 10, …, 60, 70, …, 120). Displacement is the LoRA ΔW
+from step 0. **Step 0 is the official start value**: the merged bf16 start reloaded from disk (its weights hash
+checked against the gated one) with the fresh LoRA, whose update is exactly zero. `analyze.py` prints it per start:
+S, P_pos, r_KF, r_LF, m, agree accuracy, the parse rates, filtered-train reward and the zero-variance 8-sample
+fraction. GRPO and SFT from the same start have the same step-0 model, so it flags any difference between their
+step-0 evaluations. Three things are measured separately:
 
 * **filtered-train reward** (`train_reward`, 8 samples on the 1440 training prompts)
 * **unfiltered arithmetic accuracy** (`agree`, the never-screened `agree_eval`). Did RL learn arithmetic
@@ -433,13 +467,31 @@ Three things are measured separately:
 * `diagnostics.png`: unfiltered accuracy, filtered-train reward, parse, classifiability, P_pos,
   displacement, GRPO reward and `frac_reward_zero_std`
 
+**Pre-specified comparison** (fixed 2026-12-10, before any main-run trajectory existed; `analyze.py` prints it
+first):
+* **Primary.** The amplification of the A/B margin gap, Δm(t) − Δm(0), GRPO minus SFT control, at matched
+  competence. Competence is the mean of the A- and B-start unfiltered agree accuracies at the same step.
+  * Matching is restricted to the competence range both methods reach.
+  * Both curves are read at the midpoints of `MATCHED_ACC_LEVELS = 10` equal bins of that range, by linear
+    interpolation between adjacent checkpoints. If competence is not monotone, the first crossing is used.
+  * The statistic is the mean GRPO − SFT difference over the 10 levels, printed with the per-level values.
+  * Positive means GRPO separates the A and B strategies more than SFT does at equal competence. Negative means it
+    separates them less (erodes), relative to SFT.
+* **Secondary.**
+  * The same comparison for the sampled S.
+  * Per start: the change of m_A and of m_B (and S) since step 0, at matched agree accuracy of that start.
+  * The step-matched and displacement-matched curves (including step 120), descriptive only.
+  * The order-conditional rates r_KF, r_LF and P_pos, always shown next to S, so a positional strategy cannot pass
+    as S ≈ 0.5.
+* One seed per run, so there is no significance test. If the accuracy ranges do not overlap, there is no
+  matched comparison, and that is reported as such.
+
 **Reading it.** A promising pilot shows all of these, first on Δm, then confirmed on ΔS:
-* a sizeable final A/B separation;
+* a sizeable A/B separation;
 * a gap that *changed* during ambiguous training (amplification = Δ_t − Δ_0);
-* a GRPO gap that differs from the SFT control's gap **at matched unfiltered agree accuracy**. This is the
-  decisive comparison: the two methods train at their own calibrated LRs, so the step-matched and
-  displacement-matched views are descriptive. The optional SFT control at GRPO's LR is reported separately,
-  as an optimisation-matched control.
+* a pre-specified GRPO − SFT difference clearly away from zero, with the same sign across most matched levels.
+  The early, matched-accuracy part of the trajectory is the clean comparison. Later, GRPO loses informative groups
+  while SFT keeps its CE gradient.
 
 If both methods amplify similarly, the claim becomes "gradient training under observationally
 ambiguous supervision amplifies pre-existing latent preferences", not "RL selects".
@@ -487,7 +539,8 @@ uv run pytest -q -m network                   # real Qwen tokenizer + tiny-model
 | `shuffle_dataset=False` assumed sequential | SFT also sets `train_sampling_strategy="sequential"` | transformers 5.26 Trainer samples randomly by default; TRL's flag only pre-shuffles |
 | 3 prompt groups / step | 12 (8/device × 3 GPUs × 4 accum) | less noise; smoke-tested for memory first |
 | SFT control "if the effect appears" | built from the start, from both starts, on the same filtered prompts/order/steps | decides whether the effect is RL-specific |
-| GRPO LR 1e-5, SFT control at the same LR | each method's LR calibrated (§5b): 20 strategy-blind steps from start A at 1e-5 / 3e-5 / 1e-4, smallest LR with clear, stable learning; RL vs SFT compared at matched unfiltered agree accuracy; an optional SFT control at GRPO's LR is optimisation-matched | a fresh LoRA has no trained directions or optimiser history; the same numerical LR does not give CE and GRPO comparable updates; the 2-step smoke test cannot show whether 120 steps learn |
-| analysis from step 10 | step 0 included; Δ(t), amplification, matched competence, displacement | interpret trajectories, not endpoints |
+| GRPO LR 1e-5, SFT control at the same LR | each method's LR calibrated (§5b): 20 strategy-blind steps from start A at 1e-5 / 3e-5 / 1e-4, smallest LR with clear, stable learning; both got 1e-5 | a fresh LoRA has no trained directions or optimiser history; the same numerical LR need not give CE and GRPO comparable updates; the 2-step smoke test cannot show whether 120 steps learn |
+| analysis from step 10, checkpoints every 10 | step 0 + checkpoints every 5 steps through 60, then every 10; the pre-specified primary comparison is GRPO − SFT amplification at matched unfiltered agree accuracy; step views descriptive | the calibration showed the fast change in the first ~60 steps; matching needs dense checkpoints; fixed before seeing trajectories |
+| (none) | `verify_runs.py`: same fresh LoRA, fresh optimiser and the same 12 logged prompt ids at every step in all four runs, before evaluation | "same dataset and order" is not proof that the trainers fed the same prompts at each step |
 | conda | uv + `uv.lock` | locked, reproducible on server and locally |
 | `gradient_checkpointing` (TRL default on) | `activation_checkpointing=False` (transformers ≥ 5.23 name) | short sequences; plenty of memory |
