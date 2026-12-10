@@ -3,6 +3,7 @@
     uv run python scripts/analyze.py --difficulty L3
 
 Inputs   results/<d>/runs/{grpo_A,grpo_B,sftctl_A,sftctl_B}/step_*.json   (evaluate.py --run-dir)
+         optional results/<d>/runs/sftctl_lrmatched_{A,B}                  (SFT control at GRPO's LR)
          runs/<d>/<run>/checkpoint-*/trainer_state.json                    (training logs)
 Outputs  plots/<d>/*.png, results/<d>/analysis.json (the table view of every plotted number)
 
@@ -10,9 +11,11 @@ Strategy readouts on the fixed conflict set:
     primary    m = mean log p(KITE answer) - log p(LAMP answer), teacher-forced (does not depend on the
                model getting the arithmetic right on a sampled answer)
     secondary  S = order-balanced sampled P(KITE | classifiable)
-For each readout X:  Delta_X(t) = X_A(t) - X_B(t),  amplification_X(t) = Delta_X(t) - Delta_X(0),
-and, for the RL-vs-SFT comparison, Delta_X against agree accuracy on the UNFILTERED agree set (matched
-competence) and against LoRA effective-weight displacement, not only against step.
+For each readout X:  Delta_X(t) = X_A(t) - X_B(t),  amplification_X(t) = Delta_X(t) - Delta_X(0).
+GRPO and the SFT control train at their own calibrated LRs (README section 5b), so the DECISIVE RL-vs-SFT comparison
+is Delta_X against learning progress, i.e. agree accuracy on the UNFILTERED agree set (matched competence); against
+step and against LoRA effective-weight displacement it is descriptive. The optional SFT control at GRPO's LR is
+optimisation-matched and reported separately.
 """
 
 import argparse
@@ -33,9 +36,14 @@ from rl_strategy.provenance import read_json, write_json  # noqa: E402
 # Reference palette (dataviz skill): categorical slots 1-2, validated light-mode pair.
 COLOR = {"A": "#257de0", "B": "#f47230"}
 INK, INK2, GRID, AXIS = "#191919", "#666666", "#e7e7e7", "#c2c2c2"
-DASH = {"grpo": "-", "sftctl": (0, (4, 2))}
-METHOD_LABEL = {"grpo": "GRPO", "sftctl": "SFT control"}
-RUNS = [("grpo", "A"), ("grpo", "B"), ("sftctl", "A"), ("sftctl", "B")]
+DASH = {"grpo": "-", "sftctl": (0, (4, 2)), "sftlr": (0, (1, 1.5))}
+METHOD_LABEL = {"grpo": "GRPO", "sftctl": "SFT control", "sftlr": "SFT at GRPO's LR"}
+METHODS = ("grpo", "sftctl", "sftlr")
+RUNS = [(m, s) for m in METHODS for s in ("A", "B")]
+
+
+def run_name(method, start):
+    return f"sftctl_lrmatched_{start}" if method == "sftlr" else f"{method}_{start}"
 
 plt.rcParams.update({
     "font.family": "sans-serif",
@@ -79,6 +87,7 @@ def load_trajectory(difficulty, run):
             "q": lp.get("conflict", {}).get("mean_q"),
             "agree_lp": lp.get("agree", {}).get("mean_logprob_total"),
             "train_reward": t.get("train_reward", {}).get("mean_reward"),
+            "kl": t.get("drift", {}).get("mean_kl"),
             "disp": (s.get("displacement") or {}).get("effective_fro"),
         }
     return dict(sorted(out.items()))
@@ -275,10 +284,9 @@ def fig_diagnostics(trajs, logs, path):
     handles = [
         plt.Line2D([], [], color=COLOR["A"], label="A-start"),
         plt.Line2D([], [], color=COLOR["B"], label="B-start"),
-        plt.Line2D([], [], color=INK, linestyle=DASH["grpo"], label="GRPO"),
-        plt.Line2D([], [], color=INK, linestyle=DASH["sftctl"], label="SFT control"),
-    ]
-    fig.legend(handles=handles, loc="upper left", ncol=4, bbox_to_anchor=(0.01, 1.0), labelcolor=INK2)
+    ] + [plt.Line2D([], [], color=INK, linestyle=DASH[m], label=METHOD_LABEL[m])
+         for m in METHODS if any(method == m for method, _ in trajs)]
+    fig.legend(handles=handles, loc="upper left", ncol=len(handles), bbox_to_anchor=(0.01, 1.0), labelcolor=INK2)
     fig.tight_layout(rect=(0, 0, 1, 0.94))
     fig.savefig(path)
     plt.close(fig)
@@ -303,11 +311,12 @@ def gap_rows(ta, tb, key):
     return rows
 
 
-def matched_competence(gaps):
-    if not {"grpo", "sftctl"} <= set(gaps):
+def matched_competence(gaps, other="sftctl"):
+    """GRPO vs `other` at matched unfiltered agree accuracy (the decisive comparison for other = sftctl)."""
+    if not {"grpo", other} <= set(gaps):
         return None
     paths = {}
-    for m in ("grpo", "sftctl"):
+    for m in ("grpo", other):
         pts = [(r["competence"], r["delta"]) for r in gaps[m] if r["competence"] is not None]
         paths[m] = ([p[0] for p in pts], [p[1] for p in pts])
     if not all(paths[m][0] for m in paths):
@@ -320,7 +329,7 @@ def matched_competence(gaps):
         for frac in (0.0, 0.5, 1.0):
             c = lo + frac * (hi - lo)
             dg = interpolate_at(*paths["grpo"], c)
-            ds = interpolate_at(*paths["sftctl"], c)
+            ds = interpolate_at(*paths[other], c)
             out["points"].append({"competence": c, "delta_grpo": dg, "delta_sft": ds,
                                   "grpo_minus_sft": None if None in (dg, ds) else dg - ds})
     return out
@@ -372,9 +381,9 @@ def main():
     args = parser.parse_args()
     d = args.difficulty
 
-    trajs = {(m, s): load_trajectory(d, f"{m}_{s}") for m, s in RUNS}
+    trajs = {(m, s): load_trajectory(d, run_name(m, s)) for m, s in RUNS}
     trajs = {k: v for k, v in trajs.items() if v}
-    logs = {(m, s): load_train_log(d, f"{m}_{s}") for m, s in RUNS}
+    logs = {(m, s): load_train_log(d, run_name(m, s)) for m, s in RUNS}
     if ("grpo", "A") not in trajs or ("grpo", "B") not in trajs:
         raise SystemExit("need results/<d>/runs/grpo_A and grpo_B (evaluate.py --run-dir)")
     for run, tr in trajs.items():
@@ -385,11 +394,11 @@ def main():
 
     gaps = {key: {} for key, _, _ in READOUTS}
     for key, _, _ in READOUTS:
-        for m in ("grpo", "sftctl"):
+        for m in METHODS:
             if (m, "A") in trajs and (m, "B") in trajs:
                 gaps[key][m] = gap_rows(trajs[(m, "A")], trajs[(m, "B")], key)
 
-    for m in ("grpo", "sftctl"):
+    for m in METHODS:
         if m not in gaps["margin"]:
             continue
         by_step_s = {r["step"]: r for r in gaps["S"].get(m, [])}
@@ -407,6 +416,7 @@ def main():
 
     summary = {key: {m: summarize(rows) for m, rows in gaps[key].items()} for key, _, _ in READOUTS}
     mc = {key: matched_competence(gaps[key]) for key, _, _ in READOUTS}
+    mc_lr = {key: matched_competence(gaps[key], "sftlr") for key, _, _ in READOUTS}
 
     print("\nSummary (pilot heuristics, not statistical tests)")
     for key, short, _ in READOUTS:
@@ -415,14 +425,15 @@ def main():
             print(f"    {METHOD_LABEL[m]:<12} delta{short} {s['delta_0']:+.3f} -> {s['delta_final']:+.3f} "
                   f"(amplification {s['amplification_final']:+.3f}); agree accuracy "
                   f"{fmt(s['competence_0'])} -> {fmt(s['competence_final'])}; " + "; ".join(flags_for(key, s)))
-        c = mc[key]
-        if c is None:
-            continue
-        if c["overlap"] is None:
-            print("    matched competence: GRPO and SFT competence ranges do not overlap -> "
-                  "consider the secondary SFT condition with a tuned LR (label it secondary)")
-        else:
-            print(f"    matched competence overlap {c['overlap'][0]:.3f}-{c['overlap'][1]:.3f} "
+        for other, c, what in (("sftctl", mc[key], "decisive"), ("sftlr", mc_lr[key], "optimisation-matched")):
+            if c is None:
+                continue
+            vs = f"GRPO vs {METHOD_LABEL[other]} ({what})"
+            if c["overlap"] is None:
+                print(f"    matched competence, {vs}: the agree-accuracy ranges do not overlap, so there is no "
+                      "matched-competence comparison; report the step and displacement views")
+                continue
+            print(f"    matched competence, {vs}: overlap {c['overlap'][0]:.3f}-{c['overlap'][1]:.3f} "
                   f"(monotone: {c['monotone']})")
             for p in c["points"]:
                 print(f"      acc {p['competence']:.3f}: delta{short} GRPO {fmt(p['delta_grpo'])}  "
@@ -439,7 +450,8 @@ def main():
     fig_gap(gaps, "step", "optimizer step", "A/B strategy gap vs training step",
             os.path.join(out_dir, "gap_vs_step.png"))
     fig_gap(gaps, "competence", "agree accuracy, unfiltered set (mean of A and B)",
-            "A/B strategy gap at matched competence", os.path.join(out_dir, "gap_vs_competence.png"))
+            "A/B strategy gap at matched competence (decisive GRPO vs SFT comparison)",
+            os.path.join(out_dir, "gap_vs_competence.png"))
     fig_gap(gaps, "displacement", "LoRA ΔW displacement from the start (mean of A and B)",
             "A/B strategy gap vs parameter movement", os.path.join(out_dir, "gap_vs_displacement.png"))
     fig_order(trajs, os.path.join(out_dir, "order_conditional.png"))
@@ -449,7 +461,7 @@ def main():
         "difficulty": d,
         "primary_readout": READOUTS[0][0],
         "trajectories": {f"{m}_{s}": {str(k): v for k, v in tr.items()} for (m, s), tr in trajs.items()},
-        "gaps": gaps, "summary": summary, "matched_competence": mc,
+        "gaps": gaps, "summary": summary, "matched_competence": mc, "matched_competence_lr_matched": mc_lr,
     })
     print(f"\nwrote plots/{d}/*.png and results/{d}/analysis.json")
 

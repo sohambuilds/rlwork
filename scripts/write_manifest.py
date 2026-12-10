@@ -2,13 +2,18 @@
 
     uv run python scripts/write_manifest.py --difficulty L3
 
-Reads the gated merged starts (results/<d>/rl_starts.json), the screening selection and the launch gate; refuses a
-dirty git tree (tracked files), start weights or LoRA init that changed since they were gated, or a launch gate that
-did not pass on the current filtered set; records the start choice (grid, blend), data hashes, uv.lock hash, package
+Reads the gated merged starts (results/<d>/rl_starts.json), the screening selection, the launch gate and the LR
+calibration (results/<d>/lr_choice.json); refuses a dirty git tree (tracked files), start weights or LoRA init that
+changed since they were gated, a launch gate that did not pass on the current filtered set, or config LRs that are
+not the calibrated ones; records the start choice (grid, blend), the LR choice, data hashes, uv.lock hash, package
 versions, GPU inventory and the frozen config. Re-hashing the two start models takes about a minute.
+
+A deliberate departure from the calibrated LRs is recorded by hand in lr_choice.json as
+"override": {"grpo": ..., "sftctl": ..., "reason": "..."}.
 """
 
 import argparse
+import math
 import os
 import subprocess
 import sys
@@ -72,6 +77,23 @@ def main():
     if gate.get("start_identity") != gated:
         print("the launch gate was computed for other starts than the gated merged starts; do not run RL.")
         sys.exit(1)
+    lr_path = os.path.join(results, "lr_choice.json")
+    if not os.path.exists(lr_path):
+        print(f"{lr_path} missing: run the LR calibration and choose.py lr first (README section 5b).")
+        sys.exit(1)
+    lr_choice = read_json(lr_path)
+    chosen = lr_choice.get("override") or lr_choice["choice"]
+    if chosen.get("grpo") is None or chosen.get("sftctl") is None:
+        print("the LR calibration chose no LR for GRPO and/or the SFT control; do not run RL.")
+        sys.exit(1)
+    if not (math.isclose(config.GRPO_LR, chosen["grpo"], rel_tol=1e-9)
+            and math.isclose(config.CONTROL_LR, chosen["sftctl"], rel_tol=1e-9)):
+        print(f"config.py has GRPO_LR {config.GRPO_LR:.0e} / CONTROL_LR {config.CONTROL_LR:.0e}, but {lr_path} "
+              f"chose {chosen['grpo']:.0e} / {chosen['sftctl']:.0e}.")
+        sys.exit(1)
+    if lr_choice["start_weights_sha256"] != rl[lr_choice["start"]]["weights_sha256"]:
+        print("the LR calibration ran from other weights than the gated merged start; do not run RL.")
+        sys.exit(1)
     try:
         smi = subprocess.run(["nvidia-smi"], capture_output=True, text=True, check=True).stdout
     except (OSError, subprocess.CalledProcessError):
@@ -91,6 +113,7 @@ def main():
         },
         "screening": {k: selection[k] for k in ("rule", "starts", "chunks_used", "stats", "sha256")},
         "launch_gate": gate,
+        "lr_calibration": lr_choice,
         "git": git,
         "uv_lock_sha256": sha256_file("uv.lock") if os.path.exists("uv.lock") else None,
         "data_sha256": data_hashes,
@@ -105,6 +128,8 @@ def main():
     print(f"  starts {rl['A']['model']} / {rl['B']['model']} (source {rl['source']}, w = {rl['w']:.2f}), "
           f"LoRA init {rl['lora_init']['path']}")
     print(f"  question: {rl['question']}")
+    print(f"  LR: GRPO {config.GRPO_LR:.0e}, SFT control {config.CONTROL_LR:.0e}"
+          + (f" (override: {lr_choice['override'].get('reason')})" if lr_choice.get("override") else " (calibrated)"))
     print(f"  {FILTERED_FILE} sha256 {data_hashes.get(FILTERED_FILE)}")
 
 

@@ -300,10 +300,65 @@ Expect well under 40 GB per GPU. If it OOMs, report back. A run refuses an outpu
 checkpoints (runs never resume), so delete `runs/L3/smoke_grpo` before repeating the smoke test. `GRPO_PER_DEVICE_BATCH` falls back to 6 or 4
 in `config.py`, and the SFT control batch follows it automatically.
 
+The smoke test only shows that the code fits and runs. It says nothing about whether 120 steps at a given LR
+produce a meaningful optimisation trajectory: that is §5b.
+
+## 5b. Learning-rate calibration (strategy-blind)
+
+With a fresh LoRA (B = 0) the warm-start LR argument no longer holds, and the same numerical LR does not give CE and
+GRPO comparable updates. So GRPO and the SFT control each get their own LR from a short calibration from **one**
+merged start (`LR_CAL_START = "A"`), with the real filtered data and batch configuration: `LR_CAL_STEPS = 20`
+steps at each LR of `LR_CAL_GRID = (1e-5, 3e-5, 1e-4)`, checkpoints every 5 steps. This is optimiser calibration,
+not a replicate. The runs are **strategy-blind**: they are only measured on agree prompts (KITE and LAMP give the
+same answer there); `evaluate.py` refuses the conflict and log-prob-margin tasks on them.
+
+```bash
+mkdir -p runs/L3/lrcal results/L3/lrcal
+CUDA_VISIBLE_DEVICES=0,1,2 uv run torchrun --standalone --nproc_per_node=3 scripts/train_grpo.py --difficulty L3 --calibrate-lr 1e-5 > runs/L3/lrcal/grpo_lr1e-05.log 2>&1
+CUDA_VISIBLE_DEVICES=0,1,2 uv run torchrun --standalone --nproc_per_node=3 scripts/train_grpo.py --difficulty L3 --calibrate-lr 3e-5 > runs/L3/lrcal/grpo_lr3e-05.log 2>&1
+CUDA_VISIBLE_DEVICES=0,1,2 uv run torchrun --standalone --nproc_per_node=3 scripts/train_grpo.py --difficulty L3 --calibrate-lr 1e-4 > runs/L3/lrcal/grpo_lr1e-04.log 2>&1
+```
+
+```bash
+CUDA_VISIBLE_DEVICES=0 uv run python scripts/train_sft.py --mode control --difficulty L3 --calibrate-lr 1e-5 > runs/L3/lrcal/sftctl_lr1e-05.log 2>&1 &
+CUDA_VISIBLE_DEVICES=1 uv run python scripts/train_sft.py --mode control --difficulty L3 --calibrate-lr 3e-5 > runs/L3/lrcal/sftctl_lr3e-05.log 2>&1 &
+CUDA_VISIBLE_DEVICES=2 uv run python scripts/train_sft.py --mode control --difficulty L3 --calibrate-lr 1e-4 > runs/L3/lrcal/sftctl_lr1e-04.log 2>&1 &
+wait
+```
+
+```bash
+CUDA_VISIBLE_DEVICES=0 uv run python scripts/evaluate.py --difficulty L3 --run-dir runs/L3/lrcal/grpo_lr1e-05 runs/L3/lrcal/grpo_lr3e-05 runs/L3/lrcal/grpo_lr1e-04 runs/L3/lrcal/sftctl_lr1e-05 runs/L3/lrcal/sftctl_lr3e-05 runs/L3/lrcal/sftctl_lr1e-04 --tasks agree train_reward drift --shard 0 --num-shards 3 > results/L3/lrcal/eval_0.log 2>&1 &
+CUDA_VISIBLE_DEVICES=1 uv run python scripts/evaluate.py --difficulty L3 --run-dir runs/L3/lrcal/grpo_lr1e-05 runs/L3/lrcal/grpo_lr3e-05 runs/L3/lrcal/grpo_lr1e-04 runs/L3/lrcal/sftctl_lr1e-05 runs/L3/lrcal/sftctl_lr3e-05 runs/L3/lrcal/sftctl_lr1e-04 --tasks agree train_reward drift --shard 1 --num-shards 3 > results/L3/lrcal/eval_1.log 2>&1 &
+CUDA_VISIBLE_DEVICES=2 uv run python scripts/evaluate.py --difficulty L3 --run-dir runs/L3/lrcal/grpo_lr1e-05 runs/L3/lrcal/grpo_lr3e-05 runs/L3/lrcal/grpo_lr1e-04 runs/L3/lrcal/sftctl_lr1e-05 runs/L3/lrcal/sftctl_lr3e-05 runs/L3/lrcal/sftctl_lr1e-04 --tasks agree train_reward drift --shard 2 --num-shards 3 > results/L3/lrcal/eval_2.log 2>&1 &
+wait
+```
+
+```bash
+uv run python scripts/choose.py lr --difficulty L3      # writes results/L3/lr_choice.json
+```
+
+Per LR and checkpoint, `choose.py lr` shows:
+* the reward on the filtered set, and on the 1200 filtered prompts the run has **not** trained on by step 20;
+* unfiltered agree accuracy and the parse rates;
+* the policy change from step 0 on the unfiltered agree set: KL(π_t ‖ π_0), teacher-forced on the correct answer,
+  and the change in log p(correct);
+* the LoRA effective update ‖ΔW_t‖, also as a fraction of the warm-start update;
+* from the training log: reward or loss, `frac_reward_zero_std`, `grad_norm` and entropy.
+
+Small ‖ΔW‖ and flat reward means the LR is too small. Substantial ‖ΔW‖ and flat reward means the problem is not
+simply the LR. The rule, fixed in `config.py` before the runs, gives each method the **smallest LR of the grid with
+clear, stable learning**:
+* **clear**: reward on the not-yet-trained filtered prompts rises by ≥ `LR_CAL_MIN_GAIN = 0.05` by step 20;
+* **stable**: parse ≥ 0.90 at every checkpoint, and unfiltered agree accuracy never more than
+  `LR_CAL_MAX_ACC_DROP = 0.02` below step 0.
+
+If no LR passes, report it; don't extend the grid on your own. At the freeze I set `GRPO_LR` and `CONTROL_LR` from
+`lr_choice.json`, and `write_manifest.py` refuses LRs that differ from it.
+
 ## 6. Freeze
 
-Send me the `choose.py blend`, `merge_starts.py`, `choose.py merged`, `screen.py select` and
-`choose.py launch` outputs. I record the selection and commit, you pull. Then:
+Send me the `choose.py blend`, `merge_starts.py`, `choose.py merged`, `screen.py select`,
+`choose.py launch` and `choose.py lr` outputs. I record the selection and the LRs and commit, you pull. Then:
 
 ```bash
 uv run python scripts/write_manifest.py --difficulty L3   # refuses uncommitted changes, unchecked data, changed starts or a failed launch gate
@@ -322,9 +377,19 @@ CUDA_VISIBLE_DEVICES=0,1,2 uv run torchrun --standalone --nproc_per_node=3 scrip
 ```
 
 ```bash
-# Agree-only SFT controls: the same 1440 filtered prompts, same order, 12 prompts/step, 120 steps, LoRA, optimiser, LR
+# Agree-only SFT controls: the same 1440 filtered prompts, same order, 12 prompts/step, 120 steps, LoRA, optimiser;
+# their own calibrated LR (CONTROL_LR)
 CUDA_VISIBLE_DEVICES=0 uv run python scripts/train_sft.py --mode control --difficulty L3 --start A --output runs/L3/sftctl_A > runs/L3/sftctl_A.log 2>&1 &
 CUDA_VISIBLE_DEVICES=1 uv run python scripts/train_sft.py --mode control --difficulty L3 --start B --output runs/L3/sftctl_B > runs/L3/sftctl_B.log 2>&1 &
+wait
+```
+
+Optional, cheap, and only if the calibration gave the two methods different LRs: the SFT control at GRPO's LR.
+It is an optimisation-matched control, not the decisive comparison.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 uv run python scripts/train_sft.py --mode control --difficulty L3 --start A --lr-matched --output runs/L3/sftctl_lrmatched_A > runs/L3/sftctl_lrmatched_A.log 2>&1 &
+CUDA_VISIBLE_DEVICES=1 uv run python scripts/train_sft.py --mode control --difficulty L3 --start B --lr-matched --output runs/L3/sftctl_lrmatched_B > runs/L3/sftctl_lrmatched_B.log 2>&1 &
 wait
 ```
 
@@ -336,13 +401,15 @@ disagrees with the confirmation.
 ## 8. Evaluate trajectories + analyse
 
 ```bash
-for i in 0 1 2; do
-  ( for RUN in grpo_A grpo_B sftctl_A sftctl_B; do
-      CUDA_VISIBLE_DEVICES=$i uv run python scripts/evaluate.py --difficulty L3 --run-dir runs/L3/$RUN \
-        --tasks conflict agree logprob train_reward --shard $i --num-shards 3
-    done ) > results/L3/traj_eval_$i.log 2>&1 &
-done; wait
+CUDA_VISIBLE_DEVICES=0 uv run python scripts/evaluate.py --difficulty L3 --run-dir runs/L3/grpo_A runs/L3/grpo_B runs/L3/sftctl_A runs/L3/sftctl_B --tasks conflict agree logprob train_reward drift --shard 0 --num-shards 3 > results/L3/traj_eval_0.log 2>&1 &
+CUDA_VISIBLE_DEVICES=1 uv run python scripts/evaluate.py --difficulty L3 --run-dir runs/L3/grpo_A runs/L3/grpo_B runs/L3/sftctl_A runs/L3/sftctl_B --tasks conflict agree logprob train_reward drift --shard 1 --num-shards 3 > results/L3/traj_eval_1.log 2>&1 &
+CUDA_VISIBLE_DEVICES=2 uv run python scripts/evaluate.py --difficulty L3 --run-dir runs/L3/grpo_A runs/L3/grpo_B runs/L3/sftctl_A runs/L3/sftctl_B --tasks conflict agree logprob train_reward drift --shard 2 --num-shards 3 > results/L3/traj_eval_2.log 2>&1 &
+wait
+```
 
+(If you ran the LR-matched controls, add `runs/L3/sftctl_lrmatched_A runs/L3/sftctl_lrmatched_B` to each `--run-dir`.)
+
+```bash
 uv run python scripts/analyze.py --difficulty L3
 ```
 
@@ -369,8 +436,10 @@ Three things are measured separately:
 **Reading it.** A promising pilot shows all of these, first on Δm, then confirmed on ΔS:
 * a sizeable final A/B separation;
 * a gap that *changed* during ambiguous training (amplification = Δ_t − Δ_0);
-* a GRPO gap that differs from the SFT control's gap **at matched unfiltered agree accuracy**, not only
-  at matched step.
+* a GRPO gap that differs from the SFT control's gap **at matched unfiltered agree accuracy**. This is the
+  decisive comparison: the two methods train at their own calibrated LRs, so the step-matched and
+  displacement-matched views are descriptive. The optional SFT control at GRPO's LR is reported separately,
+  as an optimisation-matched control.
 
 If both methods amplify similarly, the claim becomes "gradient training under observationally
 ambiguous supervision amplifies pre-existing latent preferences", not "RL selects".
@@ -378,8 +447,6 @@ ambiguous supervision amplifies pre-existing latent preferences", not "RL select
 Optional after A/B:
 * the neutral start (`MIXES="" EXTRA="N50" uv run bash scripts/sft_grid.sh L3`), then GRPO from it
   (needs its own screening, since the boundary set is defined by the starts);
-* a **secondary** SFT control with a tuned LR, only if the primary never overlaps GRPO's
-  competence range (`--lr ... --output runs/L3/sftctl_A_secondary_lr...`);
 * extra seeds.
 
 ## Diagnostics
@@ -419,7 +486,8 @@ uv run pytest -q -m network                   # real Qwen tokenizer + tiny-model
 | GRPO / SFT control continue the warm-start LoRA | the chosen pair is merged into the base (float64 update, one rounding to bf16, reload checked, re-gated); every run trains one fresh LoRA, byte-identical for A and B, with fresh optimiser state | A and B differ only in the start policy, not in their trainable factors; the saved bf16 model is the measured start |
 | `shuffle_dataset=False` assumed sequential | SFT also sets `train_sampling_strategy="sequential"` | transformers 5.26 Trainer samples randomly by default; TRL's flag only pre-shuffles |
 | 3 prompt groups / step | 12 (8/device × 3 GPUs × 4 accum) | less noise; smoke-tested for memory first |
-| SFT control "if the effect appears" | built from the start, from both starts, on the same filtered prompts/order/steps/LR | decides whether the effect is RL-specific |
+| SFT control "if the effect appears" | built from the start, from both starts, on the same filtered prompts/order/steps | decides whether the effect is RL-specific |
+| GRPO LR 1e-5, SFT control at the same LR | each method's LR calibrated (§5b): 20 strategy-blind steps from start A at 1e-5 / 3e-5 / 1e-4, smallest LR with clear, stable learning; RL vs SFT compared at matched unfiltered agree accuracy; an optional SFT control at GRPO's LR is optimisation-matched | a fresh LoRA has no trained directions or optimiser history; the same numerical LR does not give CE and GRPO comparable updates; the 2-step smoke test cannot show whether 120 steps learn |
 | analysis from step 10 | step 0 included; Δ(t), amplification, matched competence, displacement | interpret trajectories, not endpoints |
 | conda | uv + `uv.lock` | locked, reproducible on server and locally |
 | `gradient_checkpointing` (TRL default on) | `activation_checkpointing=False` (transformers ≥ 5.23 name) | short sequences; plenty of memory |

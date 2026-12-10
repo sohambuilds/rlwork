@@ -3,6 +3,8 @@
 GRPO and the SFT controls start from a MERGED start model (runs/<d>/starts/A|B, README section 2c) with the
 shared fresh LoRA (runs/<d>/starts/lora_init): the init is checked byte-identical in memory before training, the
 optimiser state is always fresh (runs never resume), and an output dir that already holds checkpoints is refused.
+Each run records its purpose: "main" (the experiment), "lr_calibration" (README section 5b: short, strategy-blind,
+never part of the analysis) or "lr_matched" (an SFT control at GRPO's LR, optimisation-matched).
 
 All optimiser settings are passed explicitly (SFTConfig and GRPOConfig have different defaults).
 
@@ -88,8 +90,17 @@ def sft_warm_config(output_dir: str, *, max_steps: int = config.WARM_STEPS, cpu:
     )
 
 
+PURPOSES = ("main", "lr_calibration", "lr_matched")
+
+
+def lr_calibration_dir(difficulty: str, method: str, lr: float) -> str:
+    """runs/<d>/lrcal/<method>_lr<lr>, e.g. runs/L3/lrcal/grpo_lr3e-05 (method: grpo | sftctl)."""
+    return os.path.join("runs", difficulty, "lrcal", f"{method}_lr{lr:.0e}")
+
+
 def sft_control_config(output_dir: str, *, n_procs: int = 1, max_steps: int = config.CONTROL_STEPS,
-                       lr: float = config.CONTROL_LR, cpu: bool = False) -> SFTConfig:
+                       lr: float = config.CONTROL_LR, save_every: int = config.SAVE_EVERY,
+                       cpu: bool = False) -> SFTConfig:
     if config.CONTROL_BATCH % n_procs:
         raise ValueError(f"CONTROL_BATCH={config.CONTROL_BATCH} not divisible by {n_procs} processes")
     return SFTConfig(
@@ -102,15 +113,16 @@ def sft_control_config(output_dir: str, *, n_procs: int = 1, max_steps: int = co
         shuffle_dataset=False,
         train_sampling_strategy="sequential",
         save_strategy="steps",
-        save_steps=config.SAVE_EVERY,
+        save_steps=save_every,
         save_only_model=True,
         ddp_find_unused_parameters=False,
     )
 
 
-def grpo_config(output_dir: str, *, max_steps: int = config.GRPO_STEPS, cpu: bool = False) -> GRPOConfig:
+def grpo_config(output_dir: str, *, max_steps: int = config.GRPO_STEPS, lr: float = config.GRPO_LR,
+                save_every: int = config.SAVE_EVERY, cpu: bool = False) -> GRPOConfig:
     return GRPOConfig(
-        **_shared_args(output_dir, max_steps=max_steps, lr=config.GRPO_LR, cpu=cpu),
+        **_shared_args(output_dir, max_steps=max_steps, lr=lr, cpu=cpu),
         per_device_train_batch_size=config.GRPO_PER_DEVICE_BATCH,
         gradient_accumulation_steps=config.GRPO_GRAD_ACCUM,
         num_generations=config.NUM_GENERATIONS,
@@ -130,7 +142,7 @@ def grpo_config(output_dir: str, *, max_steps: int = config.GRPO_STEPS, cpu: boo
         log_completions=True,
         num_completions_to_print=4,
         save_strategy="steps",
-        save_steps=config.SAVE_EVERY,
+        save_steps=save_every,
         save_only_model=True,
         remove_unused_columns=False,
         ddp_find_unused_parameters=False,
@@ -224,25 +236,32 @@ def train_warm_sft(dataset_path: str, output_dir: str, *, model_id: str = config
     return final
 
 
+def _check_purpose(purpose: str) -> None:
+    if purpose not in PURPOSES:
+        raise ValueError(f"purpose must be one of {PURPOSES}, got {purpose!r}")
+
+
 def train_sft_control(start_model: str, init_adapter: str, dataset_path: str, output_dir: str, *,
                       tokenizer_id: str = config.MODEL_ID, max_steps: int = config.CONTROL_STEPS,
-                      lr: float = config.CONTROL_LR, cpu: bool = False, expected_start_sha256: str | None = None,
+                      lr: float = config.CONTROL_LR, save_every: int = config.SAVE_EVERY, purpose: str = "main",
+                      cpu: bool = False, expected_start_sha256: str | None = None,
                       expected_init_sha256: str | None = None) -> str:
     n = world_size()
+    _check_purpose(purpose)
     _refuse_existing_checkpoints(output_dir)
     start = _check_start(start_model, init_adapter, expected_start_sha256, expected_init_sha256)
     dataset = load_dataset("json", data_files=dataset_path, split="train")
     trainer = SFTTrainer(
         model=_load_policy(start_model, init_adapter, cpu),
-        args=sft_control_config(output_dir, n_procs=n, max_steps=max_steps, lr=lr, cpu=cpu),
+        args=sft_control_config(output_dir, n_procs=n, max_steps=max_steps, lr=lr, save_every=save_every, cpu=cpu),
         train_dataset=dataset,
         processing_class=_tokenizer(tokenizer_id),
     )
     loaded = verify_lora_init(trainer.model, init_adapter)
     _write_meta(output_dir, kind="sft_control", model_id=tokenizer_id, **start, start_adapter=start["lora_init"],
                 lora_init_loaded_sha256=loaded, optimizer_state="fresh", dataset=dataset_path,
-                dataset_sha256=sha256_file(dataset_path), max_steps=max_steps, lr=lr, world_size=n,
-                primary=(lr == config.CONTROL_LR))
+                dataset_sha256=sha256_file(dataset_path), max_steps=max_steps, lr=lr, save_every=save_every,
+                purpose=purpose, world_size=n)
     trainer.train()
     final = os.path.join(output_dir, "final")
     trainer.save_model(final)
@@ -252,10 +271,14 @@ def train_sft_control(start_model: str, init_adapter: str, dataset_path: str, ou
 
 
 def train_grpo(start_model: str, init_adapter: str, dataset_path: str, output_dir: str, *,
-               tokenizer_id: str = config.MODEL_ID, max_steps: int = config.GRPO_STEPS, cpu: bool = False,
+               tokenizer_id: str = config.MODEL_ID, max_steps: int = config.GRPO_STEPS, lr: float = config.GRPO_LR,
+               save_every: int = config.SAVE_EVERY, purpose: str = "main", cpu: bool = False,
                require_full_world: bool = True, expected_start_sha256: str | None = None,
                expected_init_sha256: str | None = None) -> str:
     n = world_size()
+    _check_purpose(purpose)
+    if purpose == "lr_matched":
+        raise ValueError("lr_matched is an SFT-control purpose")
     if require_full_world and n != config.NUM_GPUS:
         raise RuntimeError(
             f"GRPO must run on {config.NUM_GPUS} processes (got {n}) so that each optimiser step sees "
@@ -266,7 +289,7 @@ def train_grpo(start_model: str, init_adapter: str, dataset_path: str, output_di
     dataset = load_dataset("json", data_files=dataset_path, split="train")
     trainer = GRPOTrainer(
         model=_load_policy(start_model, init_adapter, cpu),
-        args=grpo_config(output_dir, max_steps=max_steps, cpu=cpu),
+        args=grpo_config(output_dir, max_steps=max_steps, lr=lr, save_every=save_every, cpu=cpu),
         reward_funcs=correctness_reward,
         train_dataset=dataset,
         processing_class=_tokenizer(tokenizer_id),
@@ -274,7 +297,8 @@ def train_grpo(start_model: str, init_adapter: str, dataset_path: str, output_di
     loaded = verify_lora_init(trainer.model, init_adapter)
     _write_meta(output_dir, kind="grpo", model_id=tokenizer_id, **start, start_adapter=start["lora_init"],
                 lora_init_loaded_sha256=loaded, optimizer_state="fresh", dataset=dataset_path,
-                dataset_sha256=sha256_file(dataset_path), max_steps=max_steps, world_size=n)
+                dataset_sha256=sha256_file(dataset_path), max_steps=max_steps, lr=lr, save_every=save_every,
+                purpose=purpose, world_size=n)
     trainer.train()
     final = os.path.join(output_dir, "final")
     trainer.save_model(final)

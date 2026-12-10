@@ -111,7 +111,7 @@ GRPO_STEPS = 120
 GRPO_PER_DEVICE_BATCH = 8  # completions per device per micro-step
 GRPO_GRAD_ACCUM = 4
 NUM_GENERATIONS = 8
-GRPO_LR = 1e-5
+GRPO_LR = 1e-5  # PROVISIONAL until the LR calibration below (README section 5b) sets it at the freeze
 GRPO_BETA = 0.0
 GRPO_EPSILON = 0.2
 GRPO_NUM_ITERATIONS = 1
@@ -136,12 +136,31 @@ CONFIRM_SAMPLES = 16  # independent confirmation of the frozen set (two 8-sample
 assert N_RL_POOL % SCREEN_CHUNK == 0 and SCREEN_CHUNK % 2 == 0
 
 # --------------------------------------------------------------------------------------
-# Agree-only SFT control: identical prompts, order, steps, LoRA, optimiser and LR as GRPO.
-# Only the objective differs (CE on the unique correct answer vs. GRPO).
+# Agree-only SFT control: identical prompts, order, steps, LoRA and optimiser as GRPO; the objective differs (CE on
+# the unique correct answer vs. GRPO) and so does the LR. The same numerical LR does not give CE and GRPO comparable
+# updates (advisor, 2026-12-09), so each method gets its own calibrated LR and the decisive RL-vs-SFT comparison is
+# by learning progress (strategy gap vs unfiltered agree accuracy), not by step. An optional SFT control at GRPO's
+# LR (train_sft.py --lr-matched) is an optimisation-matched control, not the decisive one.
 # --------------------------------------------------------------------------------------
 CONTROL_STEPS = GRPO_STEPS
 CONTROL_BATCH = PROMPTS_PER_STEP  # one example per prompt, 12 prompts per update
-CONTROL_LR = GRPO_LR
+CONTROL_LR = 1e-5  # PROVISIONAL until the LR calibration below sets it at the freeze
+
+# --------------------------------------------------------------------------------------
+# Learning-rate calibration (README section 5b), before the freeze. GRPO and the SFT control from ONE merged start,
+# the real filtered data and batch configuration, a few steps at each LR of the grid. Strategy-blind: these runs
+# are only measured on agree prompts (KITE and LAMP give the same answer there), never on the conflict set.
+# Each method gets the smallest LR of the grid with clear, stable learning (choose.py lr):
+#   clear   reward on the filtered prompts the run has not trained on rises by >= LR_CAL_MIN_GAIN by the last step
+#   stable  parse rate >= MIN_PARSE_RATE at every checkpoint and unfiltered agree accuracy never falls by more
+#           than LR_CAL_MAX_ACC_DROP below step 0
+# --------------------------------------------------------------------------------------
+LR_CAL_GRID = (1e-5, 3e-5, 1e-4)
+LR_CAL_START = "A"
+LR_CAL_STEPS = 20
+LR_CAL_SAVE_EVERY = 5
+LR_CAL_MIN_GAIN = 0.05
+LR_CAL_MAX_ACC_DROP = 0.02
 
 # --------------------------------------------------------------------------------------
 # Evaluation defaults

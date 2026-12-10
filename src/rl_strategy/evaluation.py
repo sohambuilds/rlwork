@@ -20,6 +20,7 @@ from .metrics import (
     summarize_agree,
     summarize_agree_logprob,
     summarize_conflict,
+    summarize_drift,
     summarize_margins,
     summarize_reward_groups,
 )
@@ -319,3 +320,34 @@ def task_logprob(model, tokenizer, conflict_rows, agree_rows, *, device, batch_s
         records.append({"task": "logprob_agree", "id": row["id"], "lp": lp, "ntok": nt})
     summary = {"conflict": summarize_margins(margins), "agree": summarize_agree_logprob(agree_items)}
     return summary, records
+
+
+@torch.inference_mode()
+def task_drift(model, tokenizer, agree_rows, *, device, batch_size):
+    """How far the policy has moved from the start, strategy-blind: on the UNFILTERED agree prompts (KITE and LAMP
+    give the same answer there), teacher-forced on the correct answer, KL(pi_t || pi_0) over the full vocabulary at
+    every answer token (summed per answer) and the change in log p(correct answer). pi_0 is the same model with its
+    LoRA disabled, i.e. the start; a run's step 0 (fresh LoRA, B = 0) gives exactly zero."""
+    p_ids = prompt_token_ids(tokenizer, [r["prompt"] for r in agree_rows])
+    c_ids = [completion_token_ids(tokenizer, answer_string(r["target"])) for r in agree_rows]
+    items, records = [], []
+    for start in range(0, len(p_ids), batch_size):
+        ps, cs = p_ids[start:start + batch_size], c_ids[start:start + batch_size]
+        input_ids, mask = _pad([p + c for p, c in zip(ps, cs)], tokenizer.pad_token_id, "right")
+        input_ids, mask = input_ids.to(device), mask.to(device)
+        logits_t = model(input_ids=input_ids, attention_mask=mask).logits
+        if isinstance(model, PeftModel):
+            with model.disable_adapter():
+                logits_0 = model(input_ids=input_ids, attention_mask=mask).logits
+        else:
+            logits_0 = logits_t
+        for i, (p, c) in enumerate(zip(ps, cs)):
+            span = slice(len(p) - 1, len(p) - 1 + len(c))
+            lt = torch.log_softmax(logits_t[i, span].float(), dim=-1)
+            l0 = torch.log_softmax(logits_0[i, span].float(), dim=-1)
+            target = torch.tensor(c, device=lt.device).unsqueeze(-1)
+            item = {"kl": max(float((lt.exp() * (lt - l0)).sum()), 0.0), "lp_t": float(lt.gather(-1, target).sum()),
+                    "lp_0": float(l0.gather(-1, target).sum()), "ntok": len(c)}
+            items.append(item)
+            records.append({"task": "drift", "id": agree_rows[start + i]["id"], **item})
+    return summarize_drift(items), records

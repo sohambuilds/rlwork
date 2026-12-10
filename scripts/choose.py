@@ -12,6 +12,10 @@ Merged starts (re-gate the bf16 models written by merge_starts.py, after evaluat
 Launch gate (frozen boundary-filtered set, fresh samples from evaluate.py --tasks train_reward):
     uv run python scripts/choose.py launch --difficulty L3
 
+LR calibration (strategy-blind short runs, after evaluate.py --run-dir runs/<d>/lrcal/* --tasks agree train_reward
+drift; README section 5b): per method the smallest LR of config.LR_CAL_GRID with clear, stable learning:
+    uv run python scripts/choose.py lr --difficulty L3
+
 Calibration diagnostic (reward variance of random prompts per level; historical, the level is fixed):
     uv run python scripts/choose.py difficulty results/reward_check/base.json
 """
@@ -411,6 +415,196 @@ def launch_gate(difficulty, confirm_dir):
     print(f"LAUNCH GATE PASSED. written results/{difficulty}/launch_gate.json")
 
 
+# ----------------------------------------------------------------------------------------
+LR_METHODS = {"grpo": "GRPO", "sft_control": "SFT control"}
+
+
+def _train_log(run_dir):
+    """log_history of a run: the final trainer_state.json, else the latest checkpoint's."""
+    import glob
+    import re
+
+    path = os.path.join(run_dir, "trainer_state.json")
+    if not os.path.exists(path):
+        ckpts = sorted(glob.glob(os.path.join(run_dir, "checkpoint-*", "trainer_state.json")),
+                       key=lambda p: int(re.search(r"checkpoint-(\d+)", p).group(1)))
+        if not ckpts:
+            return []
+        path = ckpts[-1]
+    return [h for h in read_json(path)["log_history"] if "step" in h and "train_runtime" not in h]
+
+
+def _log_summary(hist):
+    """First/last-5-step means and extremes of the training log (None where a key was never logged)."""
+    def vals(key):
+        return [h[key] for h in hist if h.get(key) is not None]
+
+    def mean(xs):
+        return sum(xs) / len(xs) if xs else None
+
+    out = {}
+    for key in ("reward", "loss", "entropy", "frac_reward_zero_std", "parse_rate"):
+        v = vals(key)
+        out[key] = {"first5": mean(v[:5]), "last5": mean(v[-5:]), "mean": mean(v), "min": min(v) if v else None}
+    g = vals("grad_norm")
+    out["grad_norm"] = {"max": max(g) if g else None, "mean": mean(g),
+                        "finite": all(isinstance(x, (int, float)) and x == x and abs(x) != float("inf") for x in g)}
+    return out
+
+
+def lr_verdict(steps, log):
+    """clear / stable for one calibration run (config.LR_CAL_*). steps: {step: row}, step 0 first."""
+    first, last = steps[min(steps)], steps[max(steps)]
+    gain = last["unseen_reward"] - first["unseen_reward"]
+    clear = gain >= config.LR_CAL_MIN_GAIN
+    unstable = []
+    for t, r in steps.items():
+        for key in ("agree_parse", "train_parse"):
+            if r[key] < config.MIN_PARSE_RATE:
+                unstable.append(f"step {t}: {key} {r[key]:.3f} < {config.MIN_PARSE_RATE}")
+        if r["acc"] < first["acc"] - config.LR_CAL_MAX_ACC_DROP:
+            unstable.append(f"step {t}: agree accuracy {r['acc']:.3f} fell more than {config.LR_CAL_MAX_ACC_DROP} "
+                            f"below step 0 ({first['acc']:.3f})")
+    if not log["grad_norm"]["finite"]:
+        unstable.append("non-finite grad_norm in the training log")
+    return {"unseen_gain": gain, "clear": clear, "stable": not unstable, "unstable": unstable}
+
+
+def choose_lr(runs, grid=config.LR_CAL_GRID):
+    """Smallest grid LR whose run is clear and stable; every smaller grid LR must have been run.
+    runs: {lr: verdict}. Returns (lr or None, reason)."""
+    import math
+
+    for lr in sorted(grid):
+        match = [v for r, v in runs.items() if math.isclose(r, lr, rel_tol=1e-9)]
+        if not match:
+            return None, f"LR {lr:.0e} of the grid has not been run and evaluated"
+        if match[0]["clear"] and match[0]["stable"]:
+            return lr, "smallest LR of the grid with clear, stable learning"
+    return None, "no LR of the grid gives clear, stable learning: report, do not extend the grid on your own"
+
+
+def lr_calibration(difficulty):
+    import glob
+    import json
+    import re
+
+    from rl_strategy.adapters import displacement
+    from rl_strategy.data import FILTERED_FILE, read_jsonl
+    from rl_strategy.provenance import now_iso, sha256_file
+    from rl_strategy.starts import load_rl_starts
+
+    rl = load_rl_starts(difficulty)
+    side = config.LR_CAL_START
+    filtered = os.path.join("data", difficulty, FILTERED_FILE)
+    filtered_sha = sha256_file(filtered)
+    trained = config.LR_CAL_STEPS * config.PROMPTS_PER_STEP
+    unseen = {r["id"] for r in read_jsonl(filtered)[trained:]}
+    source = rl[side]["source_adapter"]["path"]
+    warm_norm = displacement(source, None)["effective_fro"] if os.path.exists(source) else None
+
+    table = {}
+    for meta_path in sorted(glob.glob(os.path.join("runs", difficulty, "lrcal", "*", "run_meta.json"))):
+        run_dir = os.path.dirname(meta_path)
+        name = os.path.basename(run_dir)
+        meta = read_json(meta_path)
+        if meta.get("purpose") != "lr_calibration" or meta.get("kind") not in LR_METHODS:
+            continue
+        if meta["start_weights_sha256"] != rl[side]["weights_sha256"]:
+            raise SystemExit(f"{run_dir} was trained from other weights than the gated start {side}")
+        if sha256_file(meta["dataset"]) != meta["dataset_sha256"]:
+            raise SystemExit(f"{meta['dataset']} changed since {run_dir} was trained")
+        res_dir = os.path.join("results", difficulty, "lrcal", name)
+        rerun = (f"evaluate.py --difficulty {difficulty} --run-dir {run_dir.replace(os.sep, '/')} "
+                 "--tasks agree train_reward drift")
+        steps = {}
+        for path in glob.glob(os.path.join(res_dir, "step_*.json")):
+            if not re.fullmatch(r"step_\d+\.json", os.path.basename(path)):
+                continue
+            s = read_json(path)
+            t = s["tasks"]
+            if not {"agree", "train_reward", "drift"} <= set(t):
+                raise SystemExit(f"{path} lacks agree / train_reward / drift: run {rerun}")
+            if (s.get("data_sha256") or {}).get(FILTERED_FILE) != filtered_sha:
+                raise SystemExit(f"{path} was not computed on the current {filtered}: run {rerun}")
+            rewards = []
+            with open(path[: -len(".json")] + ".records.jsonl", encoding="utf-8") as f:
+                for line in f:
+                    rec = json.loads(line)
+                    if rec.get("task") == "reward_train" and rec["id"] in unseen:
+                        rewards += rec["rewards"]
+            steps[s["step"]] = {
+                "reward": t["train_reward"]["mean_reward"],
+                "unseen_reward": sum(rewards) / len(rewards),
+                "acc": t["agree"]["accuracy"],
+                "agree_parse": t["agree"]["format_parse_rate"],
+                "train_parse": t["train_reward"]["format_parse_rate"],
+                "zero_std": t["train_reward"]["zero_std_by_group_size"].get(str(config.NUM_GENERATIONS)),
+                "kl": t["drift"]["mean_kl"],
+                "dlogp": t["drift"]["mean_delta_logprob"],
+                "disp": (s.get("displacement") or {}).get("effective_fro"),
+            }
+        expected = set(range(0, meta["max_steps"] + 1, meta["save_every"]))
+        if set(steps) != expected:
+            raise SystemExit(f"{res_dir}: evaluated steps {sorted(steps)}, expected {sorted(expected)}: run {rerun}")
+        steps = dict(sorted(steps.items()))
+        log = _log_summary(_train_log(run_dir))
+        table[name] = {"method": meta["kind"], "lr": meta["lr"], "run_dir": run_dir.replace(os.sep, "/"),
+                       "steps": steps, "log": log, "verdict": lr_verdict(steps, log)}
+    if not table:
+        raise SystemExit(f"no evaluated LR calibration runs under runs/{difficulty}/lrcal (README section 5b)")
+
+    print(f"LR calibration from merged start {side}: {config.LR_CAL_STEPS} steps x {config.PROMPTS_PER_STEP} prompts, "
+          f"strategy-blind. 'unseen' = reward on the {len(unseen)} filtered prompts not trained on by step "
+          f"{config.LR_CAL_STEPS}; KL = KL(pi_t || pi_0) per answer and dlogp = change in log p(correct) on the "
+          f"unfiltered agree set; |dW| = LoRA effective update"
+          + (f", also as a fraction of the warm-start update ({warm_norm:.3f})" if warm_norm else "") + ".")
+    print(f"clear: unseen reward gain >= {config.LR_CAL_MIN_GAIN}; stable: parse >= {config.MIN_PARSE_RATE} at "
+          f"every checkpoint, agree accuracy never more than {config.LR_CAL_MAX_ACC_DROP} below step 0\n")
+    choice, reasons = {}, {}
+    for kind, label in LR_METHODS.items():
+        runs = {n: r for n, r in table.items() if r["method"] == kind}
+        if not runs:
+            continue
+        print(f"{label}")
+        print(f"{'lr':>7} {'step':>4} {'reward':>7} {'unseen':>7} {'agree':>6} {'parse':>6} {'zstd8':>6} "
+              f"{'KL':>8} {'dlogp':>8} {'|dW|':>7} {'/warm':>6}")
+        for n, r in sorted(runs.items(), key=lambda kv: kv[1]["lr"]):
+            for t, x in r["steps"].items():
+                frac = x["disp"] / warm_norm if (warm_norm and x["disp"] is not None) else None
+                print(f"{r['lr']:>7.0e} {t:>4} {x['reward']:>7.3f} {x['unseen_reward']:>7.3f} {x['acc']:>6.3f} "
+                      f"{min(x['agree_parse'], x['train_parse']):>6.3f} {fmt(x['zero_std']):>6} {x['kl']:>8.4f} "
+                      f"{x['dlogp']:>+8.4f} {fmt(x['disp']):>7} {fmt(frac):>6}")
+            lg, v = r["log"], r["verdict"]
+            main_key = "reward" if kind == "grpo" else "loss"
+            parts = [f"{main_key} {fmt(lg[main_key]['first5'])} -> {fmt(lg[main_key]['last5'])} (first/last 5 steps)",
+                     f"grad_norm max {fmt(lg['grad_norm']['max'])}"]
+            if lg["entropy"]["first5"] is not None:
+                parts.append(f"entropy {fmt(lg['entropy']['first5'])} -> {fmt(lg['entropy']['last5'])}")
+            if kind == "grpo":
+                parts += [f"zero-std groups {fmt(lg['frac_reward_zero_std']['mean'])}",
+                          f"parse min {fmt(lg['parse_rate']['min'])}"]
+            print("        log: " + ", ".join(parts))
+            print(f"        {'CLEAR' if v['clear'] else 'not clear'} (unseen {v['unseen_gain']:+.3f}), "
+                  + ("stable" if v["stable"] else "UNSTABLE: " + "; ".join(v["unstable"])))
+        choice[kind], reasons[kind] = choose_lr({r["lr"]: r["verdict"] for r in runs.values()})
+        print(f"  -> {label}: " + (f"LR {choice[kind]:.0e}" if choice[kind] else "no LR") + f" ({reasons[kind]})\n")
+
+    out = {"difficulty": difficulty, "created": now_iso(), "start": side,
+           "start_weights_sha256": rl[side]["weights_sha256"], "filtered_sha256": filtered_sha,
+           "grid": list(config.LR_CAL_GRID), "steps": config.LR_CAL_STEPS, "warm_update_norm": warm_norm,
+           "thresholds": {"min_unseen_gain": config.LR_CAL_MIN_GAIN, "max_acc_drop": config.LR_CAL_MAX_ACC_DROP,
+                          "min_parse_rate": config.MIN_PARSE_RATE},
+           "runs": table, "choice": {"grpo": choice.get("grpo"), "sftctl": choice.get("sft_control")},
+           "reasons": {"grpo": reasons.get("grpo"), "sftctl": reasons.get("sft_control")}}
+    write_json(os.path.join("results", difficulty, "lr_choice.json"), out)
+    now = {"grpo": config.GRPO_LR, "sftctl": config.CONTROL_LR}
+    print(f"written results/{difficulty}/lr_choice.json. config.py now: GRPO_LR {now['grpo']:.0e}, "
+          f"CONTROL_LR {now['sftctl']:.0e}; set at the freeze from this choice.")
+    if None in out["choice"].values():
+        sys.exit(1)
+
+
 def main():
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -431,6 +625,8 @@ def main():
     p5 = sub.add_parser("merged")
     p5.add_argument("--difficulty", choices=list(config.DIFFICULTIES), required=True)
     p5.add_argument("--starts-results", help="default results/<d>/starts (evaluate.py --starts)")
+    p6 = sub.add_parser("lr")
+    p6.add_argument("--difficulty", choices=list(config.DIFFICULTIES), required=True)
     args = parser.parse_args()
     if args.cmd == "difficulty":
         select_difficulty(args.results, args.group_size)
@@ -441,6 +637,8 @@ def main():
                      args.grid_dir or os.path.join("results", args.difficulty, "sft_grid"))
     elif args.cmd == "merged":
         gate_merged(args.difficulty, args.starts_results or os.path.join("results", args.difficulty, "starts"))
+    elif args.cmd == "lr":
+        lr_calibration(args.difficulty)
     else:
         launch_gate(args.difficulty, args.confirm_dir or os.path.join("results", args.difficulty, "confirm"))
 

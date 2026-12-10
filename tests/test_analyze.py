@@ -58,7 +58,8 @@ def test_analyze_end_to_end(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", ["analyze.py", "--difficulty", "medium"])
     runpy.run_path(SCRIPT, run_name="__main__")
     out = capsys.readouterr().out
-    assert "matched competence overlap" in out
+    assert "matched competence, GRPO vs SFT control (decisive): overlap" in out
+    assert "SFT at GRPO's LR" not in out  # the optional LR-matched control was not run
     assert "primary readout: deltam" in out and "secondary readout: deltaS" in out
     for name in ("margin_trajectory", "strategy_trajectory", "gap_vs_step", "gap_vs_competence",
                  "gap_vs_displacement", "order_conditional", "diagnostics"):
@@ -98,3 +99,23 @@ def test_analyze_requires_the_margin(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "argv", ["analyze.py", "--difficulty", "medium"])
     with pytest.raises(SystemExit, match="margin"):
         runpy.run_path(SCRIPT, run_name="__main__")
+
+
+def test_analyze_reports_the_lr_matched_control_separately(tmp_path, monkeypatch, capsys):
+    make_fake_results(str(tmp_path))
+    for side, sign in (("A", 1), ("B", -1)):
+        out = os.path.join(str(tmp_path), "results", "medium", "runs", f"sftctl_lrmatched_{side}")
+        os.makedirs(out)
+        for step in STEPS:
+            f = step / 120
+            with open(os.path.join(out, f"step_{step}.json"), "w") as fh:
+                json.dump(fake_step(step, 0.5 + sign * 0.2, 0.04, 0.45 + 0.05 * f, 0.005 * step, sign * 2.0), fh)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["analyze.py", "--difficulty", "medium"])
+    runpy.run_path(SCRIPT, run_name="__main__")
+    out = capsys.readouterr().out
+    assert "GRPO vs SFT control (decisive)" in out and "GRPO vs SFT at GRPO's LR (optimisation-matched)" in out
+    a = json.load(open(tmp_path / "results" / "medium" / "analysis.json"))
+    assert a["matched_competence_lr_matched"]["margin"]["overlap"] is not None
+    assert a["summary"]["margin"]["sftlr"]["amplification_final"] == pytest.approx(0.0)
+

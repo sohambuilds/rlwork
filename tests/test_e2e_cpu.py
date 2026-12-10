@@ -31,6 +31,7 @@ from rl_strategy.evaluation import (
     sampling_params,
     task_agree,
     task_conflict,
+    task_drift,
     task_logprob,
     task_reward,
     truncation_in,
@@ -98,6 +99,7 @@ def test_pipeline_runs_end_to_end_on_cpu(tmp_path, monkeypatch):
     meta_grpo = json.load(open(os.path.join("runs", "grpo_A", "run_meta.json")))
     assert meta_grpo["start_model"] == rl["A"]["model"] and meta_grpo["start_adapter"] == init
     assert meta_grpo["optimizer_state"] == "fresh" and adapter_base(grpo) == rl["A"]["model"]
+    assert meta_grpo["purpose"] == "main" and meta_grpo["lr"] == config.GRPO_LR
     with pytest.raises(RuntimeError, match="never resume"):
         train_grpo(rl["A"]["model"], init, os.path.join(d, FILTERED_FILE), os.path.join("runs", "grpo_A"),
                    tokenizer_id=TINY, max_steps=2, cpu=True, require_full_world=False)
@@ -107,6 +109,7 @@ def test_pipeline_runs_end_to_end_on_cpu(tmp_path, monkeypatch):
                             expected_start_sha256=rl["B"]["weights_sha256"], **expected)
     assert os.path.exists(os.path.join(ctl, "adapter_model.safetensors"))
     meta_ctl = json.load(open(os.path.join("runs", "sftctl_B", "run_meta.json")))
+    assert meta_ctl["purpose"] == "main" and meta_ctl["lr"] == config.CONTROL_LR
     # runs from A and from B trained byte-identical fresh LoRA
     assert meta_ctl["lora_init_loaded_sha256"] == meta_grpo["lora_init_loaded_sha256"]
     with pytest.raises(RuntimeError, match="not the start recorded"):
@@ -157,3 +160,11 @@ def test_pipeline_runs_end_to_end_on_cpu(tmp_path, monkeypatch):
     assert summaries["start_A"] == pytest.approx(summaries["warm"], abs=1e-4)
     assert summaries["start_B"] == pytest.approx(summaries["warm_B"], abs=1e-4)
     assert summaries["step0_A"] == summaries["start_A"]
+
+    # strategy-blind drift from the start (LR calibration): exactly zero for the fresh LoRA, positive after training
+    with hosts.activate(start_a, init) as model:
+        d0, _ = task_drift(model, tok, agree, device="cpu", batch_size=4)
+    with hosts.activate(start_b, ctl) as model:
+        d1, rec = task_drift(model, tok, agree, device="cpu", batch_size=4)
+    assert d0["n"] == 6 and d0["mean_kl"] == 0.0 and d0["mean_delta_logprob"] == 0.0
+    assert d1["mean_kl"] > 0 and len(rec) == 6 and rec[0]["task"] == "drift"

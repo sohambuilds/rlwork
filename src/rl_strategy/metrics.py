@@ -181,6 +181,24 @@ def summarize_agree_logprob(items: list[dict]) -> dict:
     }
 
 
+def summarize_drift(items: list[dict]) -> dict:
+    """items: per agree prompt, 'kl' (KL(pi_t || pi_0) summed over the teacher-forced correct-answer tokens),
+    'lp_t' / 'lp_0' (summed log p(correct answer) under pi_t and pi_0) and 'ntok'."""
+    if not items:
+        return {"n": 0}
+    kls = sorted(x["kl"] for x in items)
+    return {
+        "n": len(items),
+        "mean_kl": _mean(kls),
+        "median_kl": kls[len(kls) // 2],
+        "mean_kl_per_token": _mean(x["kl"] / x["ntok"] for x in items),
+        "mean_logprob_t": _mean(x["lp_t"] for x in items),
+        "mean_logprob_0": _mean(x["lp_0"] for x in items),
+        "mean_delta_logprob": _mean(x["lp_t"] - x["lp_0"] for x in items),
+        "mean_abs_delta_logprob": _mean(abs(x["lp_t"] - x["lp_0"]) for x in items),
+    }
+
+
 # ----------------------------------------------------------------------------------------
 # Trajectory-level quantities
 # ----------------------------------------------------------------------------------------
