@@ -56,7 +56,8 @@ src/rl_strategy/   config (frozen constants + gates) · task · data · screenin
                    evaluation (resident base models: the hub model or merged starts; swapped LoRA adapters)
 scripts/           check_env · make_data · evaluate · choose · interpolate · merge_starts · screen · train_sft
                    train_grpo · write_manifest · verify_runs · analyze · decompose · analyze_seeds · inspect_samples
-                   sft_grid.sh
+                   sft_grid.sh · freeze (section 10)
+docs/              P1_spec.md (Phase 1 pre-registration); OVERVIEW.md is stale
 tests/             CPU tests; `-m network` needs the HF Hub; `-m slow` is the tiny-model end-to-end run
 data/ runs/ results/ plots/   generated (git-ignored); results/L3/manifest.json records hashes + commit
 ```
@@ -513,7 +514,7 @@ Optional after A/B:
    almost identical per step and per unit of weight movement through the learning phase (D ≈ 0 to about step 15).
    They separate once agree accuracy plateaus: SFT's amplification levels off, GRPO's keeps rising. The extra is
    generic: GRPO pushes the alternative strategy's answer down exactly as far as a random wrong answer (9.1). The
-   mechanism is open (9.3).
+   mechanism is open (section 10).
 
 Order: (1) decompose the margin on the existing checkpoints (no training); (2) 5 GRPO rollout seeds; (3) only if the
 late divergence replicates, the masked-SFT control; (4) then shared LoRA-init seeds; (5) only then another model.
@@ -653,7 +654,7 @@ independent-sign null, a one-sided sign-test probability of 1/32.
   seed before any of its checkpoints were evaluated and before `analyze_seeds.py` was run; the re-run passed
   `verify_runs.py`.
 
-### 9.3 Masked-SFT control (9.2 replicated; design awaiting advisor confirmation, not implemented yet)
+### 9.3 Masked-SFT control (superseded by section 10, Phase 2; kept as the record of the first proposal)
 
 `SFT-active-mask`: the SFT control's 12 prompts, order, LR, fresh LoRA and steps, but CE only on the prompts that had
 non-zero reward variance at that step in the paired GRPO run. The mask comes from that run's reward log
@@ -684,7 +685,124 @@ negative advantages set to zero (positive-only), on the same seeds. [Optional; a
 
 Phase B: 3 shared LoRA-init seeds, each init used by A/B × GRPO/SFT. This tests whether the result depends on the
 particular low-rank trainable subspace. It is a separate source of randomness from 9.2, kept apart so that a failure
-is interpretable. Then another model, e.g. Qwen3.5-4B.
+is interpretable. Then another model, e.g. Qwen3.5-4B. (Section 10 places these under Phase 4.)
+
+## 10. Experiment 0 frozen; the research programme (advisor, 2026-12-11)
+
+Sections 1–9 are **Experiment 0**. Its code: main runs at `db605e6`, rollout seeds at `e18a586`, analyses at
+`871a638`. Nothing in `data/L3`, `runs/L3`, `results/L3` or `plots/L3` changes again. Every new phase writes to its
+own directories, `data/P<n>`, `runs/P<n>`, `results/P<n>` and `plots/P<n>`, and reads Experiment 0 only.
+
+**One question, not two findings.** On an agree prompt y_K = y_L, so neither CE nor GRPO gets any direct information
+that separates "use KITE" from "use LAMP". There is no direct selection pressure on source identity. Any change in
+the conflict preference is a spillover, off the training distribution, of updates that were identical for the two
+strategies on the training examples. Experiment 0 gives a candidate transfer function:
+
+    starting distribution → distributional sharpening → change in the KITE/LAMP margin
+
+The original question then becomes testable as a prediction. Phase 1 fits that function on Experiment 0, and Phase 3
+checks it on intermediate starts. Phase 2 asks why GRPO produces it.
+
+### 10.0 Phase 0: freeze Experiment 0
+
+`scripts/freeze.py` records the sha256 of every file under the Experiment 0 roots (`data/L3`, `data/calibration`,
+`runs/L3`, `results/L3`, `plots/L3`) in `results/freeze/exp0.json`, outside those roots. Run it once, after
+`git pull`:
+
+```bash
+uv run python scripts/freeze.py write exp0
+```
+
+It prints the manifest's own sha256. That value goes into `FROZEN_MANIFEST_SHA256` in `freeze.py` and into this
+section, and the commit that records it is tagged `exp0`. Then make everything read-only and check it:
+
+```bash
+chmod -R a-w data/L3 data/calibration runs/L3 results/L3 plots/L3 results/freeze/exp0.json
+```
+
+```bash
+uv run python scripts/freeze.py check exp0
+```
+
+`check` re-hashes everything. A changed, missing or new file under a root is a FAIL. It warns about any path still
+writable; that warning means nothing if you run as root, since root can write anyway. Re-run `check` before any
+analysis that reads Experiment 0.
+
+Manifest sha256: *(pending)*.
+
+### 10.1 Phases (advisor-authorised order)
+
+| phase | what | trains? | status |
+|---|---|---|---|
+| 0 | freeze Experiment 0; Phase 1 pre-registration; build the soft-label warm starts | no | in progress |
+| 1 | response curves on Experiment 0 → the transfer prediction for Phase 3 ([docs/P1_spec.md](docs/P1_spec.md)) | no | spec awaiting sign-off |
+| 2 | mechanism matrix, run in parallel (below) | yes | to design |
+| 3 | soft-label intermediate starts; predictions from Phase 1 registered **before** training; GRPO and SFT | yes | after 1 |
+| 4 | generality: second task, Qwen3.5-4B, a non-Qwen model, another RL algorithm, reversal | yes | after 3 |
+
+**Phase 2: the mechanism matrix.** Every arm runs from the Experiment 0 starts, with their data, LoRA init, LR and
+steps. Each masked arm is paired with a GRPO rollout seed s, and k_{s,t} is the number of that seed's 12 groups that
+were active at step t:
+
+| arm | loss |
+|---|---|
+| SFT-all | the existing control |
+| SFT-active-diluted | CE only on the k_{s,t} active prompts; the denominator stays that of all 12, as in TRL's `dapo` |
+| SFT-active-renorm | the same prompts, normalised over k_{s,t} |
+| SFT-random-diluted | k_{s,t} random prompts out of the same 12, with the full denominator; 5 masks per seed |
+| GRPO | the existing runs |
+| GRPO positive-only | negative advantages set to 0; everything else unchanged, including the denominator |
+| GRPO negative-only | positive advantages set to 0 |
+| GRPO dynamic sampling | zero-variance groups discarded and refilled from a frozen reservoir in a fixed order, until 12 active groups. Run at a fixed update budget (120 steps of 12 active groups) and at a fixed rollout budget (the same number of sampled groups as vanilla GRPO). TRL has no native support, so it is our own code. |
+
+How to read it:
+
+* random ≈ active < SFT-all: the amount of gradient is enough to explain it.
+* random < active ≈ GRPO: which prompts stay active matters.
+* active-diluted < active-renorm ≈ GRPO: the normalisation, i.e. the effective update size, matters.
+* every SFT arm < GRPO: the RL loss itself matters.
+
+The sign arms record accuracy, margin, entropy, LoRA displacement, policy KL and the active fraction. If their
+displacements differ a lot, displacement-matched versions follow; the natural dynamics come first. A KL penalty is
+only a later sanity check.
+
+**Phase 3 seeds per level:** 55/45: 20 rollout seeds; 60/40: 10; 70/30: 5–10; 80/20: 5.
+
+**Phase 4.**
+
+* **Second task:** single-token answers drawn from labels that are exactly one token under every tokenizer to be
+  tested, in the real answer context; 16 or 32 labels, frozen.
+* **Qwen3.5-4B:** its own environment and lockfile (the Experiment 0 environment stays frozen). Before it enters the
+  matrix it must pass a smoke chain: load, LoRA, forward, backward, save, reload, merge, reload merged, 2 SFT steps,
+  2 GRPO steps.
+* **Reversal:** compare checkpoints at matched margin, not matched step.
+
+### 10.2 Soft-label warm starts (Phase 3 construction; being implemented)
+
+Mixed hard labels failed in two ways (section 2): at 55/45 the model learned the position rule, and at 70/30 the
+majority rule. The weight-space blends failed too (2b). The new objective gives every conflict example the same
+target distribution, so no per-example cue can beat calibration. For start A at target q:
+
+    L_A(x) = −q · log P(y_K | x) − (1 − q) · log P(y_L | x)        (B: q and 1 − q swapped)
+
+Both terms are full-sequence log-probabilities. This is a proper scoring rule: per prompt its minimum is exactly
+P(y_K) = q and P(y_L) = 1 − q. It also keeps the probability mass on the two legitimate answers, which a constraint
+on their ratio alone would not.
+
+* **Order twins.** Every conflict example appears in both orders with the same target, so position carries no
+  information. There is no positional penalty in version 1. P_pos is gated afterwards, and a penalty is added as
+  version 2 only if position still shows up.
+* **Agree anchors.** Plain CE on agree examples keeps arithmetic and format competence fixed.
+* **Targets.** q ∈ {0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.90}, with exact mirrors 1 − q, plus the neutral 0.50.
+* **Measured, not required to equal q:**
+  * q̂ = P(y_K) / (P(y_K) + P(y_L));
+  * the teacher-forced margin;
+  * the mass on {y_K, y_L};
+  * sampled S;
+  * P_pos;
+  * agree accuracy and parse rate.
+* **What success looks like:** a smooth, monotone relation from q to q̂, with low P_pos, matched agree competence
+  and mirrored margins. The chosen starts are then merged into the base as in 2c.
 
 ## Diagnostics
 
