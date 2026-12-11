@@ -509,9 +509,11 @@ Optional after A/B:
 1. *Entrenchment.* Training only on prompts where KITE and LAMP give the same answer still makes the start's own
    strategy more dominant in relative answer probability (Δm 9.9 → 18.3 under SFT, → 23.9 under GRPO). Both methods
    do it. This looks solid.
-2. *Tentative: GRPO entrenches further after competence saturates.* GRPO and SFT are almost identical per step and per
-   unit of weight movement through the learning phase (D ≈ 0 to about step 15). They separate once agree accuracy
-   plateaus: SFT's amplification levels off, GRPO's keeps rising. This needs replication and a mechanism.
+2. *GRPO entrenches further after competence saturates* (replicated over 5 rollout seeds, 9.2). GRPO and SFT are
+   almost identical per step and per unit of weight movement through the learning phase (D ≈ 0 to about step 15).
+   They separate once agree accuracy plateaus: SFT's amplification levels off, GRPO's keeps rising. The extra is
+   generic: GRPO pushes the alternative strategy's answer down exactly as far as a random wrong answer (9.1). The
+   mechanism is open (9.3).
 
 Order: (1) decompose the margin on the existing checkpoints (no training); (2) 5 GRPO rollout seeds; (3) only if the
 late divergence replicates, the masked-SFT control; (4) then shared LoRA-init seeds; (5) only then another model.
@@ -546,6 +548,25 @@ training signal per checkpoint interval: the fraction of prompt groups with zero
 sampled-completion token entropy, both from the training log, next to the evaluation-time zero-variance fraction of
 both methods. Plots: `margin_decomposition.png`, `grpo_signal.png` (against step and against the start's own margin);
 table view: `results/L3/decomposition.json`.
+
+**Result (main runs, 2026-12-10).** Late (40–120) GRPO − SFT, in nats:
+
+| start | entrenchment | generic | specific | d_pref | d_alt | d_rand |
+|---|---|---|---|---|---|---|
+| A | +1.61 | +1.61 | +0.01 | −0.26 | −1.87 | −1.86 |
+| B | +2.34 | +2.42 | −0.08 | −0.18 | −2.52 | −2.59 |
+
+* All of GRPO's extra entrenchment is generic. It pushes the alternative's answer and random wrong answers down by
+  the same extra amount, and raises the preferred answer slightly *less* than SFT. Summed over the starts this is
+  3.95 nats, i.e. essentially all of the main run's L = +3.97.
+* Within every run the specific term is about −0.5, under both methods. A negative specific term is what uniform
+  sharpening gives when the alternative starts out more probable than a random number, so it is not evidence of
+  protection; `decompose.py` prints the step-0 log p of each answer to check that condition.
+* The gap opens at steps 20–40, as GRPO's zero-variance group fraction rises from about 0.1 to 0.67 and its entropy
+  falls from 0.23 to 0.05. Over 40–120, 74–89% of GRPO's groups carry no gradient.
+
+`decompose.py --seeds` applies the same decomposition to each rollout seed's late gap (9.2), against the main SFT
+control: `results/L3/decomposition_seeds.json`. It was added after the seed results and is exploratory.
 
 ### 9.2 GRPO rollout seeds (phase A)
 
@@ -612,7 +633,27 @@ the zero-variance fraction of the actual rollouts. `analyze_seeds.py --partial` 
 so far, without a decision. Outputs: `seeds_divergence.png` (D_s per seed, the amplification curves, and each seed's
 zero-variance fraction) and `results/L3/rollout_analysis.json`.
 
-### 9.3 Masked-SFT control (only if 9.2 replicates; not implemented yet)
+**Result (2026-12-11, rollout freeze e18a586): REPLICATED (direction).** L_s > 0 for all five seeds; under a symmetric
+independent-sign null, a one-sided sign-test probability of 1/32.
+
+| | r1 | r2 | r3 | r4 | r5 | mean | median | min | max | main (not counted) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| L_s [nats] | +4.13 | +4.72 | +3.50 | +4.40 | +3.41 | +4.03 | +4.13 | +3.41 | +4.72 | +3.97 |
+
+* Magnitude: the seed-to-seed SD is about 0.57 nats, and the smallest L_s is 85% of the mean. Over the same window
+  the SFT control's own amplification averages about 8.4 nats, so GRPO adds roughly half again on top of it.
+* Secondary: early (0–20) D_s is +0.08 to +0.20 in every seed; the late slope is positive in every seed
+  (+3.9 to +7.1 per 100 steps), so the gap is still widening at step 120; both starts contribute in every seed
+  (own m_A +1.68 to +2.51, own −m_B +1.56 to +2.52); matched agree accuracy +0.30 to +0.42; matched LoRA displacement
+  +0.37 to +0.40. The main run's L (+3.97) lies inside the seed range.
+* Scope: this varies only GRPO's rollout sampling. The starts, the fresh LoRA, the data order and the deterministic SFT
+  reference are shared (9.4 varies the LoRA init).
+* Incident: `grpo_B_r1` was killed at step 51 by the host (SIGKILL on rank 0, no Python error; most likely the
+  out-of-memory killer on the shared server). It was moved to `runs/L3/crashed/grpo_B_r1` and re-run with the same
+  seed before any of its checkpoints were evaluated and before `analyze_seeds.py` was run; the re-run passed
+  `verify_runs.py`.
+
+### 9.3 Masked-SFT control (9.2 replicated; design awaiting advisor confirmation, not implemented yet)
 
 `SFT-active-mask`: the SFT control's 12 prompts, order, LR, fresh LoRA and steps, but CE only on the prompts that had
 non-zero reward variance at that step in the paired GRPO run. The mask comes from that run's reward log
@@ -622,13 +663,22 @@ non-zero reward variance at that step in the paired GRPO run. The mask comes fro
   objective does it.
 * all similar: the difference was an optimisation / control artefact.
 
-To decide before implementing:
+To decide before implementing (proposals in brackets):
 * **Normalisation.** Either the mean CE over the active prompts (the same step scale as ordinary SFT), or the sum
-  divided by all 12 (the step shrinks with the active fraction, like GRPO's `dapo` normalisation, which divides by the
-  tokens of every group).
-* **Which seed's mask.** One masked run per GRPO seed, or one run against one seed.
+  divided by all 12 (the step shrinks with the active fraction). [Sum over the active prompts' tokens divided by the
+  tokens of all 12, because that is what GRPO does: TRL's `dapo` loss divides by the completion tokens of every group
+  in the generation batch, zero-variance groups included (`grpo_trainer.py`, `num_items_in_batch`).]
+* **Which seed's mask.** One masked run per GRPO seed, or one run against one seed. [One per seed and start, 10 runs,
+  so each seed has a paired comparison.]
+* **Statistic.** [Per seed, M_s = the late (40–120) time-average of amp(masked SFT s) − amp(SFT), and the share of
+  the gap it reproduces, M_s / L_s; reported per seed with mean, median, min and max, no threshold.]
 * **Steps with nothing active** still move the weights through Adam momentum, in GRPO as in masked SFT, so that part
   matches.
+
+9.1 makes a rival mechanism concrete. GRPO's whole extra is wrong answers going down, and GRPO, unlike SFT, explicitly
+lowers the probability of its own failed samples (negative advantages). Masked SFT copies GRPO's prompt selection but
+has no such term, so "ordinary SFT ≈ masked SFT < GRPO" would point at it. The direct test would be a GRPO arm with
+negative advantages set to zero (positive-only), on the same seeds. [Optional; advisor's call.]
 
 ### 9.4 Later
 

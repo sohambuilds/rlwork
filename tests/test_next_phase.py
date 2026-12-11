@@ -202,7 +202,10 @@ def test_decompose_end_to_end(tmp_path, monkeypatch, capsys):
     assert sig[120]["grpo_minus_sft"] == pytest.approx(1.0)
     for name in ("margin_decomposition", "grpo_signal"):
         assert os.path.getsize(tmp_path / "plots" / D / f"{name}.png") > 10_000
-    assert "specific > 0: the alternative strategy itself was suppressed" in capsys.readouterr().out
+    printed = capsys.readouterr().out
+    assert "specific > 0: the alternative strategy itself was suppressed" in printed
+    assert "specific < 0: it lost less than a random wrong answer" in printed
+    assert "step-0 log p: preferred -1.000, alternative -3.000, random -10.000" in printed
 
 
 def test_decompose_asks_for_the_distractor_task(tmp_path, monkeypatch):
@@ -230,6 +233,33 @@ def _seed_world(root, c, verified_seeds=None):
             runs[name] = {"passed": verified_seeds is None or s in verified_seeds, "steps": STEPS}
     write_json(os.path.join(root, "results", D, "rollout_verified.json"),
                {"passed": verified_seeds is None, "runs": runs})
+
+
+def test_decompose_seeds(tmp_path, monkeypatch, capsys):
+    """Seed runs: preferred and random flat, own margin 2 + (1 + c) f, so only the alternative moves; SFT as in
+    _main_world (d_pref 0.25f, d_alt -0.75f, d_rand -f). Per start, GRPO s - SFT: generic -1.25f, specific
+    (1.25 + c) f; f averages 2/3 over 40-120."""
+    c = {s: 0.1 * s for s in range(1, config.N_ROLLOUT_SEEDS + 1)}
+    _seed_world(str(tmp_path), c)
+    monkeypatch.chdir(tmp_path)
+    _run("decompose.py", "--seeds")
+    out = json.load(open(tmp_path / "results" / D / "decomposition_seeds.json"))
+    for s, cs in c.items():
+        total, a = out["seeds"][f"r{s}"]["total"], out["seeds"][f"r{s}"]["per_start"]["A"]
+        assert total["entrenchment"] == pytest.approx(2 * cs * 2 / 3)  # summed over starts = analyze_seeds' L_s
+        assert a["generic"] == pytest.approx(-1.25 * 2 / 3) and a["specific"] == pytest.approx((1.25 + cs) * 2 / 3)
+    assert out["mean_over_seeds"]["entrenchment"] == pytest.approx(2 * 0.3 * 2 / 3)
+    # main GRPO (_main_world): d_pref 0.5f, d_alt -1.5f, d_rand -f -> minus SFT: entrench f, specific 0.75f per start
+    assert out["main_run_not_counted"]["total"]["specific"] == pytest.approx(2 * 0.75 * 2 / 3)
+    assert "not pre-specified" in capsys.readouterr().out
+    assert not os.path.exists(tmp_path / "results" / D / "decomposition.json")  # --seeds writes only its own output
+
+
+def test_decompose_seeds_needs_verified_seeds(tmp_path, monkeypatch):
+    _seed_world(str(tmp_path), {s: 0.1 for s in range(1, config.N_ROLLOUT_SEEDS + 1)}, verified_seeds={1})
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit, match="not all verified"):
+        _run("decompose.py", "--seeds")
 
 
 def test_analyze_seeds_replicated(tmp_path, monkeypatch, capsys):

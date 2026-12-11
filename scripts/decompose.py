@@ -1,11 +1,15 @@
 """Margin decomposition and GRPO training signal on the main runs' existing checkpoints (README section 9, step 1).
 
     uv run python scripts/decompose.py --difficulty L3
+    uv run python scripts/decompose.py --difficulty L3 --seeds    # each rollout seed's late GRPO - SFT gap, decomposed
 
 Inputs   results/<d>/runs/{grpo,sftctl}_{A,B}/step_*.json, with the distractor task (evaluate.py --tasks distractor)
          runs/<d>/grpo_{A,B}/trainer_state.json (training logs)
          results/<d>/runs_verified.json, results/<d>/manifest.json
+         --seeds: results/<d>/runs/grpo_{A,B}_r<s>/step_*.json and results/<d>/rollout_verified.json
 Outputs  plots/<d>/margin_decomposition.png, plots/<d>/grpo_signal.png, results/<d>/decomposition.json
+         --seeds: results/<d>/decomposition_seeds.json (exploratory: added after the seed results; the pre-specified
+         statistic is analyze_seeds.py's L_s)
 
 Margin decomposition. For each start the preferred answer is its committed strategy's (A: KITE, B: LAMP) and the
 alternative is the other one; "random" is the mean log p of config.DISTRACTOR_SAMPLES random wrong answers with the
@@ -18,8 +22,11 @@ format tokens cancel in every difference below. With d_X(t) = log p_X(t) - log p
                       gains on a random       loses beyond a random
                       wrong answer            wrong answer
 
-If the alternative lost probability only as one more wrong answer (generic sharpening), d_alt ~ d_rand and the
-specific term is ~0; strategy-specific suppression of the alternative makes it positive.
+If the alternative lost probability only as one more wrong answer, d_alt ~ d_rand and the specific term is ~0;
+strategy-specific suppression of the alternative makes it positive. A negative specific term (the alternative lost less
+than a random wrong answer) is what uniform sharpening gives when the alternative started out more probable than a
+random number (sharpening takes more from less probable answers): it is not evidence that the alternative is protected.
+The step-0 log p of each answer is printed so that condition can be checked.
 
 GRPO training signal. From GRPO's per-step training log: the fraction of the step's prompt groups with zero reward
 variance (no gradient) and the mean token entropy of the sampled completions, averaged over each checkpoint interval;
@@ -38,6 +45,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from analyze import (  # noqa: E402  (analyze sets the matplotlib backend and the house style)
     AXIS,
     COLOR,
+    EVAL_FILES,
     INK,
     INK2,
     METHOD_LABEL,
@@ -48,11 +56,13 @@ from analyze import (  # noqa: E402  (analyze sets the matplotlib backend and th
     rolling,
     run_name,
 )
+from analyze_seeds import SEED_FILES  # noqa: E402
 
 from rl_strategy import config  # noqa: E402
 from rl_strategy.metrics import time_average  # noqa: E402
 from rl_strategy.provenance import read_json, write_json  # noqa: E402
 from rl_strategy.runlogs import train_log  # noqa: E402
+from rl_strategy.training import rollout_seed_run  # noqa: E402
 
 METHODS = ("grpo", "sftctl")
 STARTS = ("A", "B")
@@ -85,6 +95,78 @@ def decomposition(traj, start):
 def late_averages(rows):
     steps = [r["step"] for r in rows]
     return {k: time_average(steps, [r[k] for r in rows], *config.ROLLOUT_LATE) for k in TERMS}
+
+
+def load_checked(d, run, frozen_data, verified, required=EVAL_FILES):
+    """The run's trajectory: every scheduled step evaluated, each with the distractor task."""
+    tr = load_trajectory(d, run, frozen_data, required=required)
+    expected = verified["runs"].get(run, {}).get("steps")
+    if sorted(tr) != expected:
+        raise SystemExit(f"{run}: evaluated steps {sorted(tr)}, scheduled {expected}")
+    missing = [t for t, v in tr.items() if v["lp_random"] is None]
+    if missing:
+        raise SystemExit(f"{run}: no distractor evaluation at steps {missing[:5]}...; run evaluate.py --run-dir "
+                         f"runs/{d}/{run} --tasks distractor (README section 9)")
+    return tr
+
+
+def margin_consistency(tr):
+    """Max |(lp_kite - lp_lamp) from the distractor pass - margin from the logprob task| over the checkpoints."""
+    return max(abs((v["lp_kite"] - v["lp_lamp"]) - v["margin"]) for v in tr.values())
+
+
+def seed_report(d, frozen_data, trajs):
+    """--seeds: each rollout seed's late GRPO - SFT gap, decomposed like the main runs' (exploratory: added after the
+    seed results; the pre-specified statistic is analyze_seeds.py's L_s)."""
+    rv_path = os.path.join("results", d, "rollout_verified.json")
+    rv = read_json(rv_path) if os.path.exists(rv_path) else {}
+    if not rv.get("passed"):
+        raise SystemExit(f"{rv_path}: the seed runs are not all verified (verify_runs.py --phase rollout)")
+    sft_late = {s: late_averages(decomposition(trajs[("sftctl", s)], s)) for s in STARTS}
+    groups = {f"r{k}": {s: rollout_seed_run(s, k) for s in STARTS} for k in range(1, config.N_ROLLOUT_SEEDS + 1)}
+    groups["main"] = {s: run_name("grpo", s) for s in STARTS}
+    out, consistency = {}, 0.0
+    for name, runs in groups.items():
+        per_start = {}
+        for start, run in runs.items():
+            tr = trajs[("grpo", start)] if name == "main" else load_checked(d, run, frozen_data, rv, SEED_FILES)
+            consistency = max(consistency, margin_consistency(tr))
+            g = late_averages(decomposition(tr, start))
+            per_start[start] = {k: g[k] - sft_late[start][k] for k in TERMS}
+        out[name] = {"per_start": per_start, "total": {k: sum(per_start[s][k] for s in STARTS) for k in TERMS}}
+    seeds = [n for n in out if n != "main"]
+    mean = {k: sum(out[n]["total"][k] for n in seeds) / len(seeds) for k in TERMS}
+
+    lo, hi = config.ROLLOUT_LATE
+    print("SEED-LEVEL MARGIN DECOMPOSITION (exploratory: added after the seed results, not pre-specified; the "
+          "pre-specified\nstatistic is analyze_seeds.py's L_s). GRPO run minus the SFT control, time-average over steps "
+          f"{lo}-{hi} [nats],\nsummed over the A and B starts (so entrench ~ L_s, re-scored by the distractor pass; "
+          f"max |margin difference| {consistency:.4f} nats"
+          + ("" if consistency <= CONSISTENCY_TOL else f"  WARNING: above {CONSISTENCY_TOL}") + ")")
+    print(f"{'':<12} {'entrench':>9} {'generic':>8} {'specific':>9} {'d_pref':>8} {'d_alt':>8} {'d_rand':>8} "
+          f"{'specific A':>10} {'specific B':>10}")
+
+    def line(label, total, per_start=None):
+        spec = [fmt(per_start[s]["specific"]) if per_start else "" for s in STARTS]
+        print(f"{label:<12} " + " ".join(f"{fmt(total[k]):>{w}}" for k, w in zip(TERMS, (9, 8, 9, 8, 8, 8)))
+              + f" {spec[0]:>10} {spec[1]:>10}")
+
+    for name in seeds:
+        line(name, out[name]["total"], out[name]["per_start"])
+    line(f"mean r1-r{len(seeds)}", mean)
+    line("main", out["main"]["total"], out["main"]["per_start"])
+    print("  (main = the hypothesis-generating run, not counted)")
+    print("  specific ~ 0: GRPO's extra entrenchment pushes the alternative down like any wrong answer (generic);")
+    print("  specific > 0: GRPO suppresses the alternative strategy itself beyond a random wrong answer.")
+    write_json(os.path.join("results", d, "decomposition_seeds.json"), {
+        "difficulty": d, "exploratory": "added after the seed results; not pre-specified",
+        "definitions": {"value": "late time-average of (GRPO run term - SFT control term), per start; total = A + B",
+                        "terms": {"entrenchment": "d_pref - d_alt", "generic": "d_pref - d_rand",
+                                  "specific": "d_rand - d_alt"}},
+        "late_window": [lo, hi], "consistency_max_abs_margin_difference": consistency,
+        "seeds": {n: out[n] for n in seeds}, "mean_over_seeds": mean, "main_run_not_counted": out["main"],
+    })
+    print(f"\nwrote results/{d}/decomposition_seeds.json")
 
 
 def interval_means(log, steps, key):
@@ -191,6 +273,8 @@ def fig_signal(logs, trajs, signal, path):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--difficulty", required=True)
+    parser.add_argument("--seeds", action="store_true",
+                        help="decompose each rollout seed's late GRPO - SFT gap (exploratory; README section 9.2)")
     args = parser.parse_args()
     d = args.difficulty
 
@@ -200,20 +284,12 @@ def main():
         raise SystemExit(f"{verified_path}: the runs are not verified; run verify_runs.py first (README section 7)")
     frozen_data = read_json(os.path.join("results", d, "manifest.json"))["data_sha256"]
 
-    trajs = {}
-    for method, start in [(m, s) for m in METHODS for s in STARTS]:
-        run = run_name(method, start)
-        tr = load_trajectory(d, run, frozen_data)
-        expected = verified["runs"].get(run, {}).get("steps")
-        if sorted(tr) != expected:
-            raise SystemExit(f"{run}: evaluated steps {sorted(tr)}, scheduled {expected}")
-        missing = [t for t, v in tr.items() if v["lp_random"] is None]
-        if missing:
-            raise SystemExit(f"{run}: no distractor evaluation at steps {missing[:5]}...; run evaluate.py --run-dir "
-                             f"runs/{d}/{run} --tasks distractor (README section 9)")
-        trajs[(method, start)] = tr
+    trajs = {(m, s): load_checked(d, run_name(m, s), frozen_data, verified) for m in METHODS for s in STARTS}
+    if args.seeds:
+        seed_report(d, frozen_data, trajs)
+        return
 
-    consistency = max(abs((v["lp_kite"] - v["lp_lamp"]) - v["margin"]) for tr in trajs.values() for v in tr.values())
+    consistency = max(margin_consistency(tr) for tr in trajs.values())
     decomp = {(m, s): decomposition(trajs[(m, s)], s) for m, s in trajs}
     late = {(m, s): late_averages(rows) for (m, s), rows in decomp.items()}
     lo, hi = config.ROLLOUT_LATE
@@ -223,8 +299,10 @@ def main():
     print(f"  distractor re-scoring vs the logprob task: max |margin difference| {consistency:.4f} nats"
           + ("" if consistency <= CONSISTENCY_TOL else f"  WARNING: above {CONSISTENCY_TOL}"))
     for (method, start), rows in decomp.items():
+        t0 = trajs[(method, start)][0]
         print(f"\n{METHOD_LABEL[method]}, {start}-start (preferred {NAME[PREF[start]]}, alternative "
-              f"{NAME[ALT[start]]})")
+              f"{NAME[ALT[start]]}); step-0 log p: preferred {t0[PREF[start]]:.3f}, alternative "
+              f"{t0[ALT[start]]:.3f}, random {t0['lp_random']:.3f}")
         print(f"{'step':>5} {'d_pref':>8} {'d_alt':>8} {'d_rand':>8} {'entrench':>9} {'generic':>8} {'specific':>9}")
         for r in rows:
             if r["step"] in SHOW:
@@ -241,7 +319,9 @@ def main():
             print(f"{label:<22} " + " ".join(f"{fmt(vals[k]):>{w}}" for k, w in
                                              zip(TERMS, (9, 8, 9, 8, 8, 8))))
     print("  specific ~ 0: the alternative lost probability like any wrong answer (generic sharpening);")
-    print("  specific > 0: the alternative strategy itself was suppressed beyond a random wrong answer.")
+    print("  specific > 0: the alternative strategy itself was suppressed beyond a random wrong answer;")
+    print("  specific < 0: it lost less than a random wrong answer, which uniform sharpening gives when the alternative")
+    print("  started out more probable than a random number (compare the step-0 log p above): not protection.")
 
     logs = {start: train_log(os.path.join("runs", d, run_name("grpo", start))) for start in STARTS}
     signal = {}
