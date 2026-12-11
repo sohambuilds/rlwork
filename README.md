@@ -54,9 +54,10 @@ optimised policy identical. `check_env.py --load-model` verifies that nothing fr
 src/rl_strategy/   config (frozen constants + gates) · task · data · screening · metrics · adapters · blend
                    starts (merged start models + the shared fresh LoRA) · training · runlogs · provenance
                    evaluation (resident base models: the hub model or merged starts; swapped LoRA adapters)
+                   p1 (Phase 1: candidates, categories, fits, the frozen transfer law)
 scripts/           check_env · make_data · evaluate · choose · interpolate · merge_starts · screen · train_sft
                    train_grpo · write_manifest · verify_runs · analyze · decompose · analyze_seeds · inspect_samples
-                   sft_grid.sh · freeze (section 10)
+                   sft_grid.sh · freeze (section 10) · p1_extract · p1_errors · p1_analyze (section 10.3)
 docs/              P1_spec.md (Phase 1 pre-registration); OVERVIEW.md is stale
 tests/             CPU tests; `-m network` needs the HF Hub; `-m slow` is the tiny-model end-to-end run
 data/ runs/ results/ plots/   generated (git-ignored); results/L3/manifest.json records hashes + commit
@@ -735,7 +736,7 @@ Manifest sha256: *(pending)*.
 | phase | what | trains? | status |
 |---|---|---|---|
 | 0 | freeze Experiment 0; Phase 1 pre-registration; build the soft-label warm starts | no | in progress |
-| 1 | response curves on Experiment 0 → the transfer prediction for Phase 3 ([docs/P1_spec.md](docs/P1_spec.md)) | no | spec awaiting sign-off |
+| 1 | response curves on Experiment 0 → the transfer prediction for Phase 3 ([docs/P1_spec.md](docs/P1_spec.md)) | no | spec approved 2026-12-11; code ready (10.3) |
 | 2 | mechanism matrix, run in parallel (below) | yes | to design |
 | 3 | soft-label intermediate starts; predictions from Phase 1 registered **before** training; GRPO and SFT | yes | after 1 |
 | 4 | generality: second task, Qwen3.5-4B, a non-Qwen model, another RL algorithm, reversal | yes | after 3 |
@@ -803,6 +804,63 @@ on their ratio alone would not.
   * agree accuracy and parse rate.
 * **What success looks like:** a smooth, monotone relation from q to q̂, with low P_pos, matched agree competence
   and mirrored margins. The chosen starts are then merged into the base as in 2c.
+
+### 10.3 Phase 1: running it
+
+The spec ([docs/P1_spec.md](docs/P1_spec.md)) was approved by the advisor on 2026-12-11. Every output records its
+sha256, and the analysis refuses inputs extracted under any other version, so the spec does not change from here on.
+Phase 1 reads Experiment 0 only and writes `results/P1`. Freeze Experiment 0 first (10.0).
+
+**Extraction (GPU).** 14 runs × 13 checkpoints. For each one, it records the teacher-forced log-probs of y_K, y_L and
+every structured candidate on the 512 conflict prompts, and log p over the 11 answer tokens along y_K and y_L:
+
+```bash
+mkdir -p results/P1/logs
+```
+
+```bash
+CUDA_VISIBLE_DEVICES=0 uv run python scripts/p1_extract.py --shard 0 --num-shards 3 > results/P1/logs/extract_0.log 2>&1 &
+CUDA_VISIBLE_DEVICES=1 uv run python scripts/p1_extract.py --shard 1 --num-shards 3 > results/P1/logs/extract_1.log 2>&1 &
+CUDA_VISIBLE_DEVICES=2 uv run python scripts/p1_extract.py --shard 2 --num-shards 3 > results/P1/logs/extract_2.log 2>&1 &
+```
+
+**Error taxonomy, B2 (GPU).** 240 training prompts × 16 samples at t ∈ {0, 20, 40, 80, 120}. Run it after the
+extraction, or on other GPUs:
+
+```bash
+CUDA_VISIBLE_DEVICES=0 uv run python scripts/p1_errors.py --shard 0 --num-shards 3 > results/P1/logs/errors_0.log 2>&1 &
+CUDA_VISIBLE_DEVICES=1 uv run python scripts/p1_errors.py --shard 1 --num-shards 3 > results/P1/logs/errors_1.log 2>&1 &
+CUDA_VISIBLE_DEVICES=2 uv run python scripts/p1_errors.py --shard 2 --num-shards 3 > results/P1/logs/errors_2.log 2>&1 &
+```
+
+Both scripts skip steps that are already done (same spec, data, adapter and outputs), so re-running a shard after a
+crash resumes it.
+
+**Analysis (CPU).** First confirm the freeze, then analyse:
+
+```bash
+uv run python scripts/freeze.py check exp0
+```
+
+```bash
+uv run python scripts/p1_analyze.py
+```
+
+`p1_analyze.py` refuses to run if any run or checkpoint is missing, was extracted under another spec, comes from an
+adapter whose sha256 is not the frozen one, or does not reproduce Experiment 0's own log-probs (|mean difference| ≤
+0.05 nats). It writes:
+
+* `results/P1/response.json`: P1-A, P1-A2, the transport check, coverage, B1 and B2.
+* `results/P1/transfer.json` and `transfer_draws.npz`: the law for Phase 3.
+* `results/P1/b1_prompts.jsonl`: B1 per prompt.
+
+The last line it prints is the sha256 of `transfer.json`, which itself records the draws' sha256. That value goes
+into `FROZEN_TRANSFER_SHA256` in `src/rl_strategy/p1.py` and into this section, in a commit, before any Phase 3
+training. `p1.load_law`, the only way Phase 3 reads the law, refuses while the value is unset or if either file has
+changed. Once it is set, re-running `p1_analyze.py` leaves the frozen law alone and writes `transfer.rerun.*` beside
+it, so the law is never refitted.
+
+Transfer law sha256: *(pending)*.
 
 ## Diagnostics
 
