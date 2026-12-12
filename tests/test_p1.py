@@ -371,3 +371,35 @@ def test_p1_analyze_refuses_when_exp0_is_not_reproduced(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "argv", ["p1_analyze.py", "--n-boot", "5"])
     with pytest.raises(SystemExit, match="reproduction"):
         runpy.run_path(os.path.join(ROOT, "scripts", "p1_analyze.py"), run_name="__main__")
+
+
+def test_p1_backtest_applies_the_frozen_law_unchanged(tmp_path, monkeypatch, capsys):
+    """Synthetic runs whose decision margins follow the fitted law exactly back-test with no gap; the planted extra
+    drop of the alternative in the A-start SFT control shows up as exactly that gap. The law files are not touched."""
+    monkeypatch.chdir(tmp_path)
+    _synthetic(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["p1_analyze.py", "--n-boot", "40"])
+    runpy.run_path(os.path.join(ROOT, "scripts", "p1_analyze.py"), run_name="__main__")
+    law_files = {p: sha256_file(os.path.join(p1.OUT_DIR, p)) for p in ("transfer.json", "transfer_draws.npz")}
+    before = set(os.listdir(p1.OUT_DIR))
+    monkeypatch.setattr(sys, "argv", ["p1_backtest.py"])
+    runpy.run_path(os.path.join(ROOT, "scripts", "p1_backtest.py"), run_name="__main__")
+    assert "actual/linear" in capsys.readouterr().out
+    assert set(os.listdir(p1.OUT_DIR)) - before == {"backtest.json"}
+    assert law_files == {p: sha256_file(os.path.join(p1.OUT_DIR, p)) for p in law_files}
+    runs = json.load(open(os.path.join(p1.OUT_DIR, "backtest.json")))["runs"]
+    for run in p1.RUNS:
+        e = runs[run]
+        gap = 0.0 if run != p1.sft_run("A") else -DELTA_DEC["sftctl"] * 80  # late window of 0.004 t is 0.32
+        actual = e["actual"]["movement"]["point"]
+        assert actual == pytest.approx(80 * B_DEC[run.split("_")[0]] * e["m0_mean"] + gap, abs=1e-4)
+        for scope in ("pooled", "own_start"):
+            pred = e["predicted"][scope]
+            assert actual - pred["linear_movement"]["point"] == pytest.approx(gap, abs=1e-4)
+            assert actual - pred["piecewise_movement"]["point"] == pytest.approx(gap, abs=1e-4)
+            assert p1.late_window(np.asarray(pred["linear_trajectory"])) - e["m0_mean"] == pytest.approx(
+                pred["linear_movement"]["point"], abs=1e-9)
+    for side in p1.SIDES:
+        e = runs[f"grpo_{side}_seed_mean"]
+        assert e["actual_movement"]["point"] == pytest.approx(e["predicted"]["pooled"]["linear_movement"]["point"],
+                                                              abs=1e-4)

@@ -57,7 +57,7 @@ src/rl_strategy/   config (frozen constants + gates) · task · data · screenin
                    p1 (Phase 1: candidates, categories, fits, the frozen transfer law)
 scripts/           check_env · make_data · evaluate · choose · interpolate · merge_starts · screen · train_sft
                    train_grpo · write_manifest · verify_runs · analyze · decompose · analyze_seeds · inspect_samples
-                   sft_grid.sh · freeze (section 10) · p1_extract · p1_errors · p1_analyze (section 10.3)
+                   sft_grid.sh · freeze (section 10) · p1_extract · p1_errors · p1_analyze (section 10.3) · p1_backtest (10.4)
 docs/              P1_spec.md (Phase 1 pre-registration); OVERVIEW.md is stale
 tests/             CPU tests; `-m network` needs the HF Hub; `-m slow` is the tiny-model end-to-end run
 data/ runs/ results/ plots/   generated (git-ignored); results/L3/manifest.json records hashes + commit
@@ -736,9 +736,9 @@ Manifest sha256: *(pending)*.
 | phase | what | trains? | status |
 |---|---|---|---|
 | 0 | freeze Experiment 0; Phase 1 pre-registration; build the soft-label warm starts | no | in progress |
-| 1 | response curves on Experiment 0 → the transfer prediction for Phase 3 ([docs/P1_spec.md](docs/P1_spec.md)) | no | spec approved 2026-12-11; code ready (10.3) |
+| 1 | response curves on Experiment 0 → the transfer prediction for Phase 3 ([docs/P1_spec.md](docs/P1_spec.md)) | no | done; back-test pending (10.4) |
 | 2 | mechanism matrix, run in parallel (below) | yes | to design |
-| 3 | soft-label intermediate starts; predictions from Phase 1 registered **before** training; GRPO and SFT | yes | after 1 |
+| 3 | soft-label intermediate starts; the q_0 → q_T mapping measured directly, with held-out q levels designated before training (10.4); GRPO and SFT | yes | after 1 |
 | 4 | generality: second task, Qwen3.5-4B, a non-Qwen model, another RL algorithm, reversal | yes | after 3 |
 
 **Phase 2: the mechanism matrix.** Every arm runs from the Experiment 0 starts, with their data, LoRA init, LR and
@@ -860,7 +860,56 @@ training. `p1.load_law`, the only way Phase 3 reads the law, refuses while the v
 changed. Once it is set, re-running `p1_analyze.py` leaves the frozen law alone and writes `transfer.rerun.*` beside
 it, so the law is never refitted.
 
-Transfer law sha256: *(pending)*.
+Transfer law sha256: *(pending; the advisor deferred hashing and freezing while the work is exploratory)*.
+
+### 10.4 Phase 1 results and the decisions taken on them (advisor, 2026-12-12)
+
+The inputs reproduced Experiment 0 to within 0.0025 nats.
+
+* **The alternative behaves like an ordinary wrong digit.** At the decision token it moves within about 5% of what an
+  ordinary competitor does, given the same starting log p in the same context. Late residual: SFT −0.14 against a
+  generic −2.9; GRPO −0.27 against −4.8. It falls slightly *more*, never less. GRPO − SFT is about 93% generic:
+  −0.12 [−0.16, −0.09] pooled, "ordinary"; B alone is "strategy-specific" by 0.003 nats of the band. Full sequence:
+  GRPO's extra change sits at the first differing digit, where the alternative matches the ordinary candidates that
+  diverge at the same digit.
+* **GRPO's response law is steeper:** late β is higher than SFT's by +0.08 (A) and +0.14 (B), intervals about ±0.005.
+* **Transport fails.** Adjacent digits (and near-miss answers) fall far less than their starting probability
+  predicts: +0.86 / +0.59 nats for GRPO / SFT. Distant, boundary, structural and arbitrary competitors are on the
+  curve. Late errors on the training prompts become near-misses (B2). Probability mass is not redistributed by
+  initial likelihood alone; local answer structure matters.
+* **Transfer illustration:** every q target is extrapolative, model-dependent (linear and piecewise differ 3–4×) and
+  mechanism-dependent.
+* **Training signal:** about 20% of groups are active after step 40, barely related to screening difficulty.
+  Accuracy on the training prompts is matched between GRPO and SFT (about 0.90 at the end).
+
+**Back-test (read-only).** `scripts/p1_backtest.py` applies the written law, unchanged, to Experiment 0's own
+starts. For every run it prints the predicted (pooled and own-start law, linear and piecewise) vs the actual
+late-window movement of the decision-token margin, and writes `results/P1/backtest.json`. No refit:
+
+```bash
+uv run python scripts/p1_backtest.py
+```
+
+Expected if the law cannot predict movement once one candidate owns most of the mass: about 1.5 nats predicted
+against about 5 actual.
+
+**Decisions.**
+
+1. Phase 3 is **not** a confirmatory test of the Experiment 0 law; the protocol already labels every relevant
+   prediction extrapolative. Phase 3 answers the original question directly: with two genuinely viable,
+   reward-equivalent strategies at starting preference q_0, what mapping q_0 → q_T does training induce? The
+   Experiment 0 law is plotted only as an extrapolative benchmark, labelled as such.
+2. Phase 3 is **internally predictive**. Fit levels q ∈ {0.55, 0.70, 0.90} and untouched holdouts
+   q ∈ {0.60, 0.65, 0.75, 0.80}, designated before any training. Near 55/45, substantially more rollout seeds.
+3. Phase 2's primary outcome is **not** the single slope β. It is a model-robust quantity over the empirically
+   supported starting-probability range: the average GRPO − SFT suppression across equally weighted 0.5-nat bins.
+   β is the compact secondary summary; agreement between the binwise and linear summaries is the strong result.
+4. Phase 2 proceeds as planned (masked SFT, random masks, sign split, dynamic sampling). Its job is to explain why
+   GRPO sharpens generically more than SFT. The random-mask control matters most, because screening difficulty does
+   not separate the prompts that stay active.
+5. Research tree: Experiment 0 establishes and explains generic sharpening → Phase 2 identifies causally why GRPO
+   sharpens more → Phase 3 measures amplification with both strategies live, then fits and tests a law inside that
+   regime → later, does the Phase 2 mechanism predict the Phase 3 curve?
 
 ## Diagnostics
 
