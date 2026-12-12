@@ -19,6 +19,7 @@ Models
                                        such as runs/L3/starts/A is a full model)
     --starts                          -> the merged starts A and B from results/<d>/rl_starts.json
     --blend                           -> every blend in runs/<d>/blend/index.json (interpolate.py build)
+    --p3-warm                         -> every Phase 3 soft-label warm start, runs/P3/warm/<name>/final (README 10.2)
     --run-dir runs/L3/grpo_A [...]    -> per run: step_0 (the start model + the fresh zero LoRA) + every
                                          checkpoint-N, with LoRA displacement from step_0, written to
                                          results/<d>/runs/<run> (LR calibration runs: results/<d>/lrcal/<run>).
@@ -196,6 +197,12 @@ def blend_models(difficulty):
     return [(m["name"], *model_from_path(m["path"])) for m in load_index(difficulty)["models"]]
 
 
+def p3_warm_models():
+    from rl_strategy import p3
+
+    return [(name, *model_from_path(os.path.join(p3.WARM_RUNS, name, "final"))) for name, _, _ in p3.warm_starts()]
+
+
 def run_out_dir(difficulty, run_dir, meta):
     """results/<d>/runs/<run>, or results/<d>/lrcal/<run> for an LR calibration run."""
     kind = "lrcal" if meta.get("purpose") == "lr_calibration" else "runs"
@@ -226,6 +233,7 @@ def main():
     parser.add_argument("--models", nargs="*", default=[])
     parser.add_argument("--starts", action="store_true", help="add the merged starts A and B (results/<d>/rl_starts.json)")
     parser.add_argument("--blend", action="store_true", help="add every blend in runs/<d>/blend/index.json")
+    parser.add_argument("--p3-warm", action="store_true", help="add every Phase 3 warm start (runs/P3/warm/*/final)")
     parser.add_argument("--run-dir", nargs="+", default=[], help="one or more training run dirs")
     parser.add_argument("--tasks", nargs="+", choices=TASKS, required=True)
     parser.add_argument("--reward-difficulties", nargs="+", default=list(config.DIFFICULTIES),
@@ -270,8 +278,10 @@ def main():
         plain += rl_start_models(args.difficulty)
     if args.blend:
         plain += blend_models(args.difficulty)
+    if args.p3_warm:
+        plain += p3_warm_models()
     if plain and args.out_dir is None:
-        parser.error("--out-dir is required with --models / --starts / --blend")
+        parser.error("--out-dir is required with --models / --starts / --blend / --p3-warm")
     if args.out_dir is not None and len(args.run_dir) > 1:
         parser.error("--out-dir with several --run-dir would mix their steps; leave it out (default per run)")
     models = [(name, base, path, {"out_dir": args.out_dir}) for name, base, path in plain]

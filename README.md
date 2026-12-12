@@ -55,9 +55,11 @@ src/rl_strategy/   config (frozen constants + gates) · task · data · screenin
                    starts (merged start models + the shared fresh LoRA) · training · runlogs · provenance
                    evaluation (resident base models: the hub model or merged starts; swapped LoRA adapters)
                    p1 (Phase 1: candidates, categories, fits, the frozen transfer law)
+                   p3 (Phase 3: twin data, levels, readout) · soft_training (the soft-label warm-start trainer)
 scripts/           check_env · make_data · evaluate · choose · interpolate · merge_starts · screen · train_sft
                    train_grpo · write_manifest · verify_runs · analyze · decompose · analyze_seeds · inspect_samples
                    sft_grid.sh · freeze (section 10) · p1_extract · p1_errors · p1_analyze (section 10.3) · p1_backtest (10.4)
+                   p3_warm (10.2)
 docs/              P1_spec.md (Phase 1 pre-registration); OVERVIEW.md is stale
 tests/             CPU tests; `-m network` needs the HF Hub; `-m slow` is the tiny-model end-to-end run
 data/ runs/ results/ plots/   generated (git-ignored); results/L3/manifest.json records hashes + commit
@@ -735,10 +737,10 @@ Manifest sha256: *(pending)*.
 
 | phase | what | trains? | status |
 |---|---|---|---|
-| 0 | freeze Experiment 0; Phase 1 pre-registration; build the soft-label warm starts | no | in progress |
-| 1 | response curves on Experiment 0 → the transfer prediction for Phase 3 ([docs/P1_spec.md](docs/P1_spec.md)) | no | done; back-test pending (10.4) |
-| 2 | mechanism matrix, run in parallel (below) | yes | to design |
-| 3 | soft-label intermediate starts; the q_0 → q_T mapping measured directly, with held-out q levels designated before training (10.4); GRPO and SFT | yes | after 1 |
+| 0 | freeze Experiment 0; Phase 1 pre-registration | no | done (digests deferred while exploratory) |
+| 1 | response curves on Experiment 0 ([docs/P1_spec.md](docs/P1_spec.md)) | no | done and frozen (10.4) |
+| 2 | mechanism matrix (below; primary outcome in 10.4) | yes | in progress, parallel with 3 |
+| 3 | soft-label intermediate starts (10.2); the m0 → m_T mapping measured directly, held-out q levels designated before training (10.4); GRPO and SFT | yes | in progress: warm starts built (10.2), next the continuum readout |
 | 4 | generality: second task, Qwen3.5-4B, a non-Qwen model, another RL algorithm, reversal | yes | after 3 |
 
 **Phase 2: the mechanism matrix.** Every arm runs from the Experiment 0 starts, with their data, LoRA init, LR and
@@ -778,7 +780,7 @@ only a later sanity check.
   2 GRPO steps.
 * **Reversal:** compare checkpoints at matched margin, not matched step.
 
-### 10.2 Soft-label warm starts (Phase 3 construction; being implemented)
+### 10.2 Soft-label warm starts (Phase 3 construction)
 
 Mixed hard labels failed in two ways (section 2): at 55/45 the model learned the position rule, and at 70/30 the
 majority rule. The weight-space blends failed too (2b). The new objective gives every conflict example the same
@@ -804,6 +806,82 @@ on their ratio alone would not.
   * agree accuracy and parse rate.
 * **What success looks like:** a smooth, monotone relation from q to q̂, with low P_pos, matched agree competence
   and mirrored margins. The chosen starts are then merged into the base as in 2c.
+
+**As built** ([p3.py](src/rl_strategy/p3.py), [soft_training.py](src/rl_strategy/soft_training.py),
+[p3_warm.py](scripts/p3_warm.py)):
+
+* **Data.** Experiment 0's 512 warm slots (400 conflict, 112 agree anchors), read-only and in Experiment 0's slot order.
+  Each slot is followed by its order twin, giving 1024 examples in `data/P3/soft_twins.jsonl`, and every batch of 8
+  holds 4 twin pairs. The anchors are twinned too, so they stay 22% of the data, as in Experiment 0. The file holds no
+  weights: all 15 starts train on identical rows, and only (w_K, w_L) differ.
+* **Starts.** N50 and A/B at each q, 15 in all. Every start begins from the same LoRA init (the seed is set before the
+  adapter is created) and uses Experiment 0's warm-start LoRA, optimiser, LR 1e-4 and batch 8. Each trains 256 steps,
+  two passes, with a checkpoint at step 128 (end of the first pass) as a convergence check.
+* **Tokenisation and loss.** Each example is tokenised as evaluation and GRPO see it: the chat-templated prompt, then
+  the answer, then end-of-turn. The loss divides by the weighted count of completion tokens, so q = 1 is exactly
+  Experiment 0's hard-label CE. `soft_log.jsonl` records, per step, the batch's q̂ and mass before the update.
+* **Readout.** `evaluate.py` on Experiment 0's `conflict_eval`, whose KITE and LAMP answers have equal token length,
+  and on `agree_eval`.
+
+```bash
+uv run python scripts/p3_warm.py data
+```
+
+It prints 4 PASS lines and the file's sha256.
+
+```bash
+mkdir -p runs/P3/warm
+```
+
+```bash
+CUDA_VISIBLE_DEVICES=0 uv run python scripts/p3_warm.py train --shard 0 --num-shards 3 > runs/P3/warm/train_0.log 2>&1 &
+CUDA_VISIBLE_DEVICES=1 uv run python scripts/p3_warm.py train --shard 1 --num-shards 3 > runs/P3/warm/train_1.log 2>&1 &
+CUDA_VISIBLE_DEVICES=2 uv run python scripts/p3_warm.py train --shard 2 --num-shards 3 > runs/P3/warm/train_2.log 2>&1 &
+```
+
+Each GPU trains 5 starts, one after another, each in its own process that logs to `runs/P3/warm/<name>.log`. Finished
+starts are skipped. If a start fails, delete its directory `runs/P3/warm/<name>` and re-run that shard.
+
+```bash
+mkdir -p results/P3/warm
+```
+
+```bash
+CUDA_VISIBLE_DEVICES=0 uv run python scripts/evaluate.py --difficulty L3 --p3-warm --tasks conflict agree logprob --agree-samples 8 --out-dir results/P3/warm --shard 0 --num-shards 3 > results/P3/warm/eval_0.log 2>&1 &
+CUDA_VISIBLE_DEVICES=1 uv run python scripts/evaluate.py --difficulty L3 --p3-warm --tasks conflict agree logprob --agree-samples 8 --out-dir results/P3/warm --shard 1 --num-shards 3 > results/P3/warm/eval_1.log 2>&1 &
+CUDA_VISIBLE_DEVICES=2 uv run python scripts/evaluate.py --difficulty L3 --p3-warm --tasks conflict agree logprob --agree-samples 8 --out-dir results/P3/warm --shard 2 --num-shards 3 > results/P3/warm/eval_2.log 2>&1 &
+```
+
+```bash
+uv run python scripts/p3_warm.py summary
+```
+
+The summary prints one row per start:
+
+* the target, and q̂ (mean and median);
+* the teacher-forced P_pos (q̂ on KITE-first minus LAMP-first prompts);
+* the margin m0 and the mass;
+* sampled S and P_pos;
+* agree accuracy and parse rate;
+* the training-batch q̂ at the end of each pass.
+
+It applies these checks:
+
+| check | condition |
+|---|---|
+| monotone | N50 at 0.50, A rising and B falling with q |
+| mirror | \|q̂_A + q̂_B − 1\| ≤ 0.05 at every q |
+| position | P_pos ≤ 0.15, sampled and teacher-forced |
+| agree | accuracy within 0.05 of N50 |
+| parse | ≥ 0.90 |
+
+Smoothness is described, not gated: the steps in q̂ between adjacent levels are printed next to the requested steps.
+The summary writes `results/P3/warm_summary.json`. If q̂ saturates or jumps the way the hard labels did, stop and
+report; do not force a continuum.
+
+**Levels fixed before any Phase 3 training** (`p3.FIT_LEVELS`, `p3.HOLDOUT_LEVELS`, committed 2026-12-12): the fit
+anchors are q ∈ {0.55, 0.70, 0.90} and the holdouts q ∈ {0.60, 0.65, 0.75, 0.80}. The holdouts' warm starts are built
+and measured like the others, since their m0 is an input. Only their RL outcomes are held out of the fit.
 
 ### 10.3 Phase 1: running it
 
@@ -882,34 +960,81 @@ The inputs reproduced Experiment 0 to within 0.0025 nats.
 * **Training signal:** about 20% of groups are active after step 40, barely related to screening difficulty.
   Accuracy on the training prompts is matched between GRPO and SFT (about 0.90 at the end).
 
-**Back-test (read-only).** `scripts/p1_backtest.py` applies the written law, unchanged, to Experiment 0's own
-starts. For every run it prints the predicted (pooled and own-start law, linear and piecewise) vs the actual
-late-window movement of the decision-token margin, and writes `results/P1/backtest.json`. No refit:
+**Exploratory back-test of the frozen P1 transfer models.** `scripts/p1_backtest.py` (read-only, no refit)
+applies the written models, unchanged, to Experiment 0's own starts. It compares the predicted and actual
+late-window movement of the decision-token margin m = log p(preferred digit) − log p(alternative digit), and writes
+`results/P1/backtest.json`:
 
 ```bash
 uv run python scripts/p1_backtest.py
 ```
 
-Expected if the law cannot predict movement once one candidate owns most of the mass: about 1.5 nats predicted
-against about 5 actual.
+The starting decision-token margin is +2.10 (A) and +2.34 (B). Movement in nats; GRPO is the mean of the 5 seeds:
+
+| | actual | linear (pooled) | piecewise (pooled) | piecewise (own start) |
+|---|---|---|---|---|
+| GRPO A | +5.87 | +0.61 | +4.62 | +5.38 |
+| GRPO B | +4.91 | +0.68 | +4.80 | +4.02 |
+| SFT A | +3.89 | +0.38 | +2.92 | +3.56 |
+| SFT B | +2.99 | +0.43 | +3.04 | +2.38 |
+| GRPO − SFT, A | +1.98 | +0.23 | +1.70 | +1.82 |
+| GRPO − SFT, B | +1.92 | +0.25 | +1.76 | +1.64 |
+
+**The linear extrapolation fails strongly. The pre-specified piecewise model reproduces much of the committed-start
+movement, but the evaluation is largely outside registered support and is not treated as confirmation.**
+
+* What fails is a single linear law, fitted mostly on wrong competitors, extrapolated to a high-probability winning
+  token. The competitor side holds: the alternative moves like an ordinary competitor (about −5.1 nats GRPO, −3.1
+  SFT). The miss is the winner. The linear law has it falling with its context's common downward shift, by about
+  4 nats; it actually rises by about 0.3.
+* The response is strongly nonlinear near the top of the distribution; a high-probability token escapes the common
+  downward movement of its competitors.
+* Three caveats on the piecewise agreement: only 14–15% of the prompts lie in registered support; the evaluation is
+  in the same runs and contexts that produced the curve; start A is under-predicted in every seed.
+* Raw extra GRPO suppression appears mostly as a context-wide downward shift. That is descriptive, in this
+  parameterisation, not a mechanistic decomposition; Phase 2 decides mechanism.
+
+**What Phase 1 established (P1 is frozen; it is not modified further).**
+
+1. The alternative is essentially an ordinary competitor.
+2. GRPO suppresses competitors more strongly than matched SFT.
+3. The difference sits primarily at the decision token.
+4. Starting probability is not sufficient: near-miss structure matters (adjacent digits are protected), so the
+   dynamics are not p_T ∝ p_0^(1/T).
+5. A global linear response fails badly at the top of the distribution.
+6. A nonlinear response captures much more, but the relevant region lacks support.
+7. So Experiment 0 cannot cleanly predict the regime in which two strategies are both live.
 
 **Decisions.**
 
-1. Phase 3 is **not** a confirmatory test of the Experiment 0 law; the protocol already labels every relevant
-   prediction extrapolative. Phase 3 answers the original question directly: with two genuinely viable,
-   reward-equivalent strategies at starting preference q_0, what mapping q_0 → q_T does training induce? The
-   Experiment 0 law is plotted only as an extrapolative benchmark, labelled as such.
-2. Phase 3 is **internally predictive**. Fit levels q ∈ {0.55, 0.70, 0.90} and untouched holdouts
-   q ∈ {0.60, 0.65, 0.75, 0.80}, designated before any training. Near 55/45, substantially more rollout seeds.
-3. Phase 2's primary outcome is **not** the single slope β. It is a model-robust quantity over the empirically
-   supported starting-probability range: the average GRPO − SFT suppression across equally weighted 0.5-nat bins.
-   β is the compact secondary summary; agreement between the binwise and linear summaries is the strong result.
-4. Phase 2 proceeds as planned (masked SFT, random masks, sign split, dynamic sampling). Its job is to explain why
-   GRPO sharpens generically more than SFT. The random-mask control matters most, because screening difficulty does
-   not separate the prompts that stay active.
-5. Research tree: Experiment 0 establishes and explains generic sharpening → Phase 2 identifies causally why GRPO
-   sharpens more → Phase 3 measures amplification with both strategies live, then fits and tests a law inside that
-   regime → later, does the Phase 2 mechanism predict the Phase 3 curve?
+1. **Phase 3 measures the law directly** in the regime where two genuinely viable, reward-equivalent strategies both
+   hold meaningful mass. It is not a confirmatory test of the Experiment 0 law; the Experiment 0 models (piecewise
+   and linear) are plotted only as exploratory benchmarks, labelled as such.
+2. **Phase 3 is internally predictive**, all against the *measured* starting margin m0 = log P_K − log P_L, never the
+   nominal q (soft-label training may not realise the requested ratio):
+   * targets q ∈ {0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.90} (with mirrors);
+   * fit anchors q ∈ {0.55, 0.70, 0.90} and untouched holdouts q ∈ {0.60, 0.65, 0.75, 0.80}, designated before any
+     training;
+   * a monotone piecewise-linear mapping m0 → Δm through the anchors' measured points, fitted separately for GRPO
+     and for SFT, then used to predict the holdouts;
+   * also predicted: D(m0) = Δm_GRPO(m0) − Δm_SFT(m0), where in starting-preference space RL begins to differ
+     from SFT;
+   * 20 rollout seeds at q = 0.55, where drift competes with the signal.
+3. **Phase 2 primary:** for ordinary competitors in supported bins,
+   G(ℓ0) = E[Δlog p_GRPO − Δlog p_SFT | log p_0 = ℓ0], reported binwise over starting log-probability and
+   summarised by the equally weighted mean over the supported 0.5-nat bins. It uses raw changes, so it keeps the
+   whole effect, including the common downward movement. Reported separately as shape descriptors: Δβ, the
+   alternative's residual, the category residuals and the first-divergence-token effects.
+4. **Phase 2 runs as planned**: SFT-all; active-mask diluted and renormalised; random-mask controls; full GRPO;
+   positive-only; negative-only; dynamic sampling. Its job is to explain why GRPO's generic sharpening is steeper
+   than SFT's. The random-mask control matters most, because screening difficulty does not separate the prompts
+   that stay active.
+5. **The near-miss result stands on its own.** The Phase 4 single-token task should use a label set with no
+   semantic or numeric adjacency: if the protection disappears, numeric structure caused it; if similar
+   neighbourhoods appear anyway, representation geometry does.
+6. **Phases 2 and 3 run in parallel.** Phase 3 does not wait for the mechanism results.
+7. Research tree: Experiment 0 establishes generic sharpening → Phase 2 identifies causally why GRPO sharpens more →
+   Phase 3 measures the m0 → m_T curve with both strategies live → does the Phase 2 mechanism explain its shape?
 
 ## Diagnostics
 
