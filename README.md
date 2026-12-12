@@ -740,7 +740,7 @@ Manifest sha256: *(pending)*.
 | 0 | freeze Experiment 0; Phase 1 pre-registration | no | done (digests deferred while exploratory) |
 | 1 | response curves on Experiment 0 ([docs/P1_spec.md](docs/P1_spec.md)) | no | done and frozen (10.4) |
 | 2 | mechanism matrix (below; primary outcome in 10.4) | yes | in progress, parallel with 3 |
-| 3 | soft-label intermediate starts (10.2); the m0 → m_T mapping measured directly, held-out q levels designated before training (10.4); GRPO and SFT | yes | in progress: warm starts built (10.2), next the continuum readout |
+| 3 | soft-label intermediate starts (10.2); the m0 → m_T mapping measured directly, held-out q levels designated before training (10.4); GRPO and SFT | yes | V1 warm starts failed the continuum checks (10.2; frozen as a diagnostic, not used); V2 construction experiment built (10.5); RL not launched |
 | 4 | generality: second task, Qwen3.5-4B, a non-Qwen model, another RL algorithm, reversal | yes | after 3 |
 
 **Phase 2: the mechanism matrix.** Every arm runs from the Experiment 0 starts, with their data, LoRA init, LR and
@@ -882,6 +882,65 @@ report; do not force a continuum.
 **Levels fixed before any Phase 3 training** (`p3.FIT_LEVELS`, `p3.HOLDOUT_LEVELS`, committed 2026-12-12): the fit
 anchors are q ∈ {0.55, 0.70, 0.90} and the holdouts q ∈ {0.60, 0.65, 0.75, 0.80}. The holdouts' warm starts are built
 and measured like the others, since their m0 is an input. Only their RL outcomes are held out of the fit.
+
+**V1 result (2026-12-12): failed the checks.** It is frozen as a diagnostic and not used for Phase 3. The 15
+starts (`p3_warm.py summary`; "pos" is the teacher-forced |q̂_KF − q̂_LF| and the sampled P_pos):
+
+| start | target P(y_K) | q̂ | m0 | mass | pos (teacher-forced / sampled) | agree | training q̂, pass 1 / 2 |
+|---|---|---|---|---|---|---|---|
+| N50 | 0.50 | 0.496 | −0.02 | 0.344 | 0.165 / 0.214 | 0.598 | 0.498 / 0.472 |
+| A55 | 0.55 | 0.544 | +0.39 | 0.359 | 0.140 / 0.230 | 0.631 | 0.575 / 0.569 |
+| B55 | 0.45 | 0.424 | −0.53 | 0.324 | 0.072 / 0.055 | 0.605 | 0.466 / 0.450 |
+| A60 | 0.60 | 0.571 | +0.52 | 0.311 | 0.087 / 0.209 | 0.633 | 0.631 / 0.569 |
+| B60 | 0.40 | 0.324 | −1.48 | 0.292 | 0.166 / 0.148 | 0.521 | 0.314 / 0.357 |
+| A65 | 0.65 | 0.928 | +3.85 | 0.446 | 0.014 / 0.049 | 0.602 | 0.921 / 0.898 |
+| B65 | 0.35 | 0.240 | −2.05 | 0.314 | 0.060 / 0.088 | 0.573 | 0.282 / 0.245 |
+| A70 | 0.70 | 0.930 | +4.51 | 0.502 | 0.038 / 0.022 | 0.591 | 0.947 / 0.917 |
+| B70 | 0.30 | 0.155 | −3.03 | 0.408 | 0.017 / 0.019 | 0.611 | 0.041 / 0.075 |
+| A75 | 0.75 | 0.933 | +4.79 | 0.446 | 0.020 / 0.022 | 0.554 | 0.973 / 0.923 |
+| B75 | 0.25 | 0.049 | −5.26 | 0.529 | 0.028 / 0.002 | 0.603 | 0.014 / 0.041 |
+| A80 | 0.80 | 0.970 | +5.24 | 0.481 | 0.020 / 0.029 | 0.568 | 0.991 / 0.959 |
+| B80 | 0.20 | 0.027 | −5.29 | 0.455 | 0.005 / 0.002 | 0.530 | 0.009 / 0.047 |
+| A90 | 0.90 | 0.985 | +7.45 | 0.557 | 0.010 / 0.015 | 0.584 | 0.997 / 0.995 |
+| B90 | 0.10 | 0.008 | −7.76 | 0.623 | 0.002 / 0.000 | 0.646 | 0.003 / 0.001 |
+
+The checks:
+
+* monotone: PASS.
+* mirror: FAIL, at 0.60, 0.65 and 0.70 only.
+* position: FAIL, at N50, A55, A60 and B60 only.
+* agree: FAIL, B60 −0.077 and B80 −0.068 from N50.
+* parse: PASS.
+
+The stop rule above applied. Observations:
+
+* **The A side jumps** between q = 0.60 and 0.65: q̂ 0.571 → 0.928, m0 +0.52 → +3.85. The training-batch q̂ jumps
+  too (A65 is at 0.92 by the end of the first pass), so the optimiser produces the jump, not the readout. The B side
+  is graded but overshoots every target.
+* **Position contamination is confined to the near-neutral starts.** N50 picks the first-listed reading about 61% of
+  the time. The committed starts are clean.
+* **The measured m0 does not rescue V1** (advisor). An m0 = 0.52 start that is partly positional and an m0 = 3.85
+  start that is cleanly source-based are not two points on one scalar axis.
+
+**The jump is a construction result, not a general claim about SFT.** Under the ordinary soft-label objective,
+Qwen3-4B shows a sharp transition from mixed or positional behaviour to a committed source policy as the requested
+source preference rises.
+
+**Candidate mechanism.** Write M = P(y_K) + P(y_L) and q̂ = P(y_K) / M. The V1 loss of a conflict example is then
+−log M + CE(q, q̂). It rewards two things: mass on the two legitimate answers, and calibration of their ratio.
+
+The measured mass is 0.29–0.36 at the mixed starts and 0.45–0.62 at the committed ones: computing one answer well is
+easier than holding both. Take two stand-in states, mixed (q̂ = q, M ≈ 0.31–0.33) and committed (q̂ ≈ 0.93,
+M ≈ 0.45). Their losses:
+
+| q | mixed | committed | cheaper |
+|---|---|---|---|
+| 0.60 | 1.84 nats | 1.91 nats | mixed |
+| 0.65 | 1.76 nats | 1.78 nats | about a tie |
+| 0.70 | 1.72 nats | 1.65 nats | committed |
+
+The crossover falls where the jump happened. This is a consistency check, not a proof. Section 10.5 tests it
+causally.
 
 ### 10.3 Phase 1: running it
 
@@ -1035,6 +1094,133 @@ movement, but the evaluation is largely outside registered support and is not tr
 6. **Phases 2 and 3 run in parallel.** Phase 3 does not wait for the mechanism results.
 7. Research tree: Experiment 0 establishes generic sharpening → Phase 2 identifies causally why GRPO sharpens more →
    Phase 3 measures the m0 → m_T curve with both strategies live → does the Phase 2 mechanism explain its shape?
+
+### 10.5 Warm-start V2 construction (advisor, 2026-12-12)
+
+Phase 3 does not launch on the V1 starts (10.2). V1's runs and readouts stay where they are, read-only. V2 writes
+only to `runs/P3/warm_v2/<variant>` and `results/P3/warm_v2/<variant>`, with one variant per objective, named
+`g<γ>_p<λ>` (for example `g4_p0` or `g4_p0.25`).
+
+**Objective.** For a conflict example, V1 is −log M + CE(w_K, q̂). V2 is
+
+    L = −log M + γ · CE(w_K, q̂)    [+ λ · (m_KF − m_LF)² per order-twin pair]
+
+Here m = log P(y_K) − log P(y_L), measured on the KITE-first and the LAMP-first twin. Anchors keep plain CE, and the
+loss keeps V1's token-weighted denominator. γ = 1, λ = 0 is V1 exactly; a test checks this bit for bit.
+
+* **Neither term moves the optimum**, which stays P(y_K) = w_K, P(y_L) = w_L, M = 1. γ only sets the price of
+  miscalibration against mass when the model cannot reach the optimum. The penalty says only that swapping the order
+  must not change the preference, not which source wins: its gradients on the two twins' margins sum to zero.
+* **Twins share a minibatch.** Every batch of 8 is 4 twin pairs, and `p3_warm.py data` checks this. The trainer
+  refuses the penalty on a batch with an unpaired twin.
+* **Units of λ.** Near q = 0.5, the calibration term already charges about γ·d²/16 for a twin pair whose margins
+  differ by d. The penalty adds λ·d².
+* **Watch agree competence.** Adam largely normalises away the overall loss scale, so raising γ also weakens the
+  mass and anchor terms relative to calibration.
+* **Logging.** `soft_log.jsonl` also records, per step, the batch means of −log M, the CE and |m_KF − m_LF|.
+
+**Steps** (advisor):
+
+1. Run the trajectory check on V1 (read-only): when A65 tips, and whether M rises at that point.
+2. Freeze V1.
+3. Build the weighted-calibration loss (done).
+4. Run γ ∈ {1, 2, 4} on the transition set: N50 and A/B at 55, 60, 65 and 70.
+   * γ = 1 re-runs V1 through the V2 code path, which measures how reproducible the tipping is.
+   * If `g1_p0` A65 comes out mixed where V1's A65 committed, the transition is sensitive to the trajectory.
+5. At the best γ, run λ ∈ {0.25, 1, 4, 16} on N50 and A/B at 55 and 60. Pick the smallest λ that gives P_pos ≤ 0.10
+   (preferably ≤ 0.05) without moving q̂ materially.
+6. Combine both fixes on the transition set.
+7. Only then train all 15 starts with the frozen V2 objective.
+
+Within a variant, finished starts are skipped. Steps 6 and 7 therefore reuse the starts that the same objective has
+already trained. The summary warns if one variant's starts were trained at different commits.
+
+**What step 4 decides.**
+
+* **If γ smooths A60 → A65, reduces the B overshoot and improves the mirror, while mass and agree competence stay
+  acceptable:** the construction exists, and the −log M vs calibration trade-off substantially explains the V1
+  transition. Expected if so: the newly mixed starts carry less mass than V1's committed ones.
+* **If γ smooths the transition with no loss of mass:** the trade-off was not what prevented mixing, and the
+  explanation is incomplete.
+* **If γ = 2 and 4 leave the discontinuity:** the simple explanation is incomplete. If V2 cannot produce a continuum
+  at all, Phase 3 becomes a basin-of-attraction experiment rather than a smooth amplification law: it asks where the
+  model snaps from mixed or positional behaviour to a committed source. Not before.
+
+**Acceptance before Phase 3** (`p3_warm.py summary --variant V --set S`). Numbers marked * are provisional, for the
+advisor to confirm.
+
+| check | condition |
+|---|---|
+| position | max(teacher-forced, sampled) P_pos ≤ 0.10 for every start (≤ 0.05 preferred) |
+| monotone | the measured margin rises from N50 along A and falls from N50 along B |
+| holes* | each margin step between adjacent levels exceeds the requested logit step by at most 1.0 nat (V1's A60 → A65 step was 3.33 against a requested 0.21) |
+| mirror* | \|m_A + m_B\| ≤ max(0.25 · (\|m_A\| + \|m_B\|) / 2, 0.25 nat) at each level |
+| agree | \|acc(A_q) − acc(B_q)\| ≤ 0.05 at each level; the gap to N50 is reported |
+| parse | ≥ 0.90 |
+| mass* | ≥ 0.25 (V1 ranged 0.29–0.62) |
+
+Step 1:
+
+```bash
+uv run python scripts/p3_warm.py trajectory --names N50 A60 A65 B60 B65 B70
+```
+
+Step 2:
+
+```bash
+chmod -R a-w runs/P3/warm results/P3/warm results/P3/warm_summary.json
+```
+
+Step 4. One command per GPU; each trains 9 of the 27 (γ, start) jobs, one after another:
+
+```bash
+mkdir -p runs/P3/warm_v2 results/P3/warm_v2
+```
+
+```bash
+CUDA_VISIBLE_DEVICES=0 nohup uv run python scripts/p3_warm.py train --gamma 1 2 4 --set transition --shard 0 --num-shards 3 > runs/P3/warm_v2/train_gamma_0.log 2>&1 &
+```
+
+```bash
+CUDA_VISIBLE_DEVICES=1 nohup uv run python scripts/p3_warm.py train --gamma 1 2 4 --set transition --shard 1 --num-shards 3 > runs/P3/warm_v2/train_gamma_1.log 2>&1 &
+```
+
+```bash
+CUDA_VISIBLE_DEVICES=2 nohup uv run python scripts/p3_warm.py train --gamma 1 2 4 --set transition --shard 2 --num-shards 3 > runs/P3/warm_v2/train_gamma_2.log 2>&1 &
+```
+
+Evaluate only after all three have finished: each shard lists the trained starts when it begins. Each variant's
+readouts go to `results/P3/warm_v2/<variant>`.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 nohup uv run python scripts/evaluate.py --difficulty L3 --p3-variant g1_p0 g2_p0 g4_p0 --tasks conflict agree logprob --agree-samples 8 --shard 0 --num-shards 3 > results/P3/warm_v2/eval_gamma_0.log 2>&1 &
+```
+
+```bash
+CUDA_VISIBLE_DEVICES=1 nohup uv run python scripts/evaluate.py --difficulty L3 --p3-variant g1_p0 g2_p0 g4_p0 --tasks conflict agree logprob --agree-samples 8 --shard 1 --num-shards 3 > results/P3/warm_v2/eval_gamma_1.log 2>&1 &
+```
+
+```bash
+CUDA_VISIBLE_DEVICES=2 nohup uv run python scripts/evaluate.py --difficulty L3 --p3-variant g1_p0 g2_p0 g4_p0 --tasks conflict agree logprob --agree-samples 8 --shard 2 --num-shards 3 > results/P3/warm_v2/eval_gamma_2.log 2>&1 &
+```
+
+```bash
+uv run python scripts/p3_warm.py compare --set transition --variants v1 g1_p0 g2_p0 g4_p0
+```
+
+```bash
+uv run python scripts/p3_warm.py trajectory --variant g4_p0 --names N50 A60 A65 B60 B65 B70
+```
+
+`compare` prints q̂, margin, mass, P_pos and agree accuracy for each start under each variant. It then gives each
+variant's acceptance checks and writes `results/P3/warm_v2/summaries/compare_transition.json`.
+
+Steps 5–7 use the same commands with the chosen γ (written G below; the exact commands are given once G is known):
+
+* step 5: `train --gamma G --pos-weight 0.25 1 4 16 --set neutral`, then `evaluate.py --p3-variant gG_p0.25 gG_p1
+  gG_p4 gG_p16`, then `compare --set neutral --variants gG_p0 gG_p0.25 gG_p1 gG_p4 gG_p16`;
+* step 6: `train --gamma G --pos-weight L --set transition`, then `summary --variant gG_pL --set transition`;
+* step 7: the same with `--set all`.
 
 ## Diagnostics
 

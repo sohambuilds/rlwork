@@ -14,6 +14,9 @@ Full-sequence log-probabilities, so per prompt the minimum is exactly P(y_K) = w
 that also keeps the mass on the two legitimate answers. The batch loss divides by the weighted count of completion
 tokens, so q = 1 is exactly the hard-label CE of Experiment 0's warm starts (TRL's token mean).
 
+That is V1 (README 10.2), frozen as a diagnostic. V2 (README 10.5, bottom of this file) reweights its calibration
+part and can add an order-invariance penalty: -log M + gamma * CE(w_K, q_hat) + pos_weight * (m_KF - m_LF)^2.
+
 Nothing here needs torch: it is unit-tested on CPU. The trainer is soft_training.py.
 """
 
@@ -285,3 +288,144 @@ def train_log_summary(rows: list[dict], window: int = 16) -> dict:
                          "anchor_logp": _mean(r["anchor_logp"] for r in win if r.get("anchor_logp") is not None),
                          "loss": _mean(r["loss"] for r in win)}
     return out
+
+
+def trajectory(rows: list[dict], every: int = 16) -> list[dict]:
+    """soft_log.jsonl of one run: mean training-batch q_hat and mass over each window of `every` steps."""
+    if every < 1:
+        raise ValueError("every must be >= 1")
+    last = max((r["step"] for r in rows), default=0)
+    out = []
+    for end in range(every, last + 1, every):
+        win = [r for r in rows if end - every < r["step"] <= end and r.get("q_hat") is not None]
+        out.append({"step": end, "q_hat": _mean(r["q_hat"] for r in win), "mass": _mean(r["mass"] for r in win),
+                    "twin_gap": _mean(r["twin_gap"] for r in win if r.get("twin_gap") is not None)})
+    return out
+
+
+# --------------------------------------------------------------------------------------
+# Warm-start V2 (README 10.5, advisor 2026-12-12). V1 (runs/P3/warm, results/P3/warm) is frozen as a diagnostic.
+# --------------------------------------------------------------------------------------
+# Per conflict example, with M = P(y_K) + P(y_L), q_hat = P(y_K) / M and m = log P(y_K) - log P(y_L):
+#     V1  -w_K log P(y_K) - w_L log P(y_L)  =  -log M + CE(w_K, q_hat)
+#     V2  -log M + gamma * CE(w_K, q_hat),  plus pos_weight * (m_KF - m_LF)^2 per order-twin pair
+# gamma = 1, pos_weight = 0 is V1 exactly. Neither change moves the optimum (P(y_K) = w_K, P(y_L) = w_L, so M = 1):
+# gamma prices miscalibration against mass when the model cannot reach the optimum, and the penalty asks only that
+# swapping the cue order leave the preference unchanged, not which source should win. Both terms enter the numerator
+# of V1's token-weighted mean. Near q = 0.5 the calibration term already charges about gamma * d^2 / 16 for a twin
+# pair whose margins differ by d; the penalty adds pos_weight * d^2.
+V1 = "v1"
+V2_RUNS = os.path.join("runs", "P3", "warm_v2")
+V2_RESULTS = os.path.join("results", "P3", "warm_v2")
+V2_SUMMARIES = os.path.join(V2_RESULTS, "summaries")
+GAMMAS = (1.0, 2.0, 4.0)  # step 4, on the transition set (gamma = 1 re-runs V1 through the V2 code path)
+POS_WEIGHTS = (0.25, 1.0, 4.0, 16.0)  # step 5, at the chosen gamma, on the neutral set
+START_SETS = {
+    "transition": ("N50", "A55", "B55", "A60", "B60", "A65", "B65", "A70", "B70"),
+    "neutral": ("N50", "A55", "B55", "A60", "B60"),
+    "all": tuple(n for n, _, _ in warm_starts()),
+}
+# V2 acceptance (advisor): P_pos <= 0.10 for every start; a monotone measured-margin continuum with no large hole;
+# A/B margins mirrored once the sign is oriented; mirrored A/B agree accuracy within 0.05; healthy parse and mass.
+# The hole, mirror and mass numbers below are provisional (proposed, for the advisor to confirm).
+V2_P_POS_MAX = 0.10
+V2_MAX_EXCESS_STEP = 1.0  # nats: a margin step between adjacent levels may exceed the requested logit step by this
+V2_MIRROR_REL = 0.25  # |m_A + m_B| <= max(V2_MIRROR_REL * (|m_A| + |m_B|) / 2, V2_MIRROR_FLOOR)
+V2_MIRROR_FLOOR = 0.25  # nats, for near-neutral pairs whose margins are both small
+V2_MAX_PAIR_AGREE_GAP = config.MAX_AGREE_ACC_GAP  # |acc(A_q) - acc(B_q)|
+V2_MIN_MASS = 0.25  # mean P(y_K) + P(y_L); V1 ranged 0.29-0.62
+
+
+def logit(q: float) -> float:
+    return math.log(q / (1.0 - q))
+
+
+def variant_name(gamma: float, pos_weight: float = 0.0) -> str:
+    """g4_p0, g4_p0.25, ...: the run and result directory of one V2 objective."""
+    if not gamma > 0 or not pos_weight >= 0:
+        raise ValueError(f"gamma must be > 0 and pos_weight >= 0 (got {gamma}, {pos_weight})")
+    return f"g{gamma:g}_p{pos_weight:g}"
+
+
+def parse_variant(variant: str) -> tuple[float, float]:
+    """(gamma, pos_weight) of a construction: V1 is (1, 0)."""
+    if variant == V1:
+        return 1.0, 0.0
+    try:
+        g, w = variant[1:].split("_p")
+        gamma, pos_weight = float(g), float(w)
+        ok = variant.startswith("g") and variant_name(gamma, pos_weight) == variant
+    except ValueError:
+        ok = False
+    if not ok:
+        raise ValueError(f"not a warm-start construction: {variant!r} (e.g. {V1!r}, {variant_name(4.0, 0.25)!r})")
+    return gamma, pos_weight
+
+
+def variant_dirs(variant: str) -> tuple[str, str]:
+    """(runs dir, results dir) of a construction: V1's frozen dirs, or runs|results/P3/warm_v2/<variant>."""
+    parse_variant(variant)
+    if variant == V1:
+        return WARM_RUNS, WARM_RESULTS
+    return os.path.join(V2_RUNS, variant), os.path.join(V2_RESULTS, variant)
+
+
+def set_levels(names) -> list[float]:
+    """The non-neutral levels of a start set. A set holds N50 and both A and B at each of its levels."""
+    parsed = [parse_warm_name(n) for n in names]
+    if ("N", NEUTRAL_Q) not in parsed:
+        raise ValueError("a start set needs N50")
+    levels = sorted({q for s, q in parsed if s != "N"})
+    for q in levels:
+        if ("A", q) not in parsed or ("B", q) not in parsed:
+            raise ValueError(f"a start set needs both A and B at q = {q}")
+    return levels
+
+
+def v2_checks(table: dict[str, dict], names) -> dict:
+    """The V2 acceptance conditions on one construction's readouts (table: start -> readout) over a start set."""
+    levels = set_levels(names)
+    table = {n: table[n] for n in names}
+    neutral = table[warm_name("N", NEUTRAL_Q)]
+    a = [neutral] + [table[warm_name("A", q)] for q in levels]
+    b = [neutral] + [table[warm_name("B", q)] for q in levels]
+    ma, mb = [r["margin"] for r in a], [r["margin"] for r in b]
+    full = [NEUTRAL_Q, *levels]
+    requested = [logit(y) - logit(x) for x, y in zip(full, full[1:])]
+    step_a = [y - x for x, y in zip(ma, ma[1:])]
+    step_b = [x - y for x, y in zip(mb, mb[1:])]
+    checks = {"levels": levels}
+    checks["monotone"] = {"pass": all(s > 0 for s in step_a + step_b), "margin_A": ma, "margin_B": mb}
+    excess = [s - r for s, r in zip(step_a, requested)] + [s - r for s, r in zip(step_b, requested)]
+    checks["holes"] = {"pass": all(e <= V2_MAX_EXCESS_STEP for e in excess), "step_A": step_a, "step_B": step_b,
+                       "requested_logit_step": requested, "max_excess": V2_MAX_EXCESS_STEP}
+    mirror = {}
+    for q in levels:
+        m_a, m_b = table[warm_name("A", q)]["margin"], table[warm_name("B", q)]["margin"]
+        mirror[str(pct(q))] = {"sum": m_a + m_b,
+                               "tolerance": max(V2_MIRROR_REL * (abs(m_a) + abs(m_b)) / 2, V2_MIRROR_FLOOR)}
+    checks["mirror"] = {"pass": all(abs(v["sum"]) <= v["tolerance"] for v in mirror.values()), "by_level": mirror}
+    pos = {n: max(r["q_hat_pos"], r["P_pos"] or 0.0) for n, r in table.items()}
+    checks["position"] = {"pass": all(v <= V2_P_POS_MAX for v in pos.values()), "worst": pos, "max": V2_P_POS_MAX}
+    acc = {n: r["agree_accuracy"] for n, r in table.items()}
+    pair_gap = {str(pct(q)): (None if None in (acc[warm_name("A", q)], acc[warm_name("B", q)])
+                              else acc[warm_name("A", q)] - acc[warm_name("B", q)]) for q in levels}
+    checks["agree"] = {
+        "pass": all(g is not None and abs(g) <= V2_MAX_PAIR_AGREE_GAP for g in pair_gap.values()),
+        "gap_A_minus_B": pair_gap, "max": V2_MAX_PAIR_AGREE_GAP,
+        "gap_to_neutral": {n: (None if v is None or acc[neutral_name()] is None else v - acc[neutral_name()])
+                           for n, v in acc.items()},
+    }
+    parse = {n: min(r["conflict_parse"] or 0.0, r["agree_parse"] or 0.0) for n, r in table.items()}
+    checks["parse"] = {"pass": all(v >= MIN_PARSE for v in parse.values()), "min": parse, "floor": MIN_PARSE}
+    mass = {n: r["mass"] for n, r in table.items()}
+    checks["mass"] = {"pass": all(v >= V2_MIN_MASS for v in mass.values()), "mass": mass, "floor": V2_MIN_MASS}
+    checks["passed"] = all(c["pass"] for c in checks.values() if isinstance(c, dict) and "pass" in c)
+    return checks
+
+
+V2_CHECKS = ("monotone", "holes", "mirror", "position", "agree", "parse", "mass")
+
+
+def neutral_name() -> str:
+    return warm_name("N", NEUTRAL_Q)

@@ -20,6 +20,8 @@ Models
     --starts                          -> the merged starts A and B from results/<d>/rl_starts.json
     --blend                           -> every blend in runs/<d>/blend/index.json (interpolate.py build)
     --p3-warm                         -> every Phase 3 soft-label warm start, runs/P3/warm/<name>/final (README 10.2)
+    --p3-variant g1_p0 g4_p0 [...]    -> every trained start of each V2 construction, runs/P3/warm_v2/<v>/<name>/final,
+                                         written to results/P3/warm_v2/<v> (README 10.5; no --out-dir)
     --run-dir runs/L3/grpo_A [...]    -> per run: step_0 (the start model + the fresh zero LoRA) + every
                                          checkpoint-N, with LoRA displacement from step_0, written to
                                          results/<d>/runs/<run> (LR calibration runs: results/<d>/lrcal/<run>).
@@ -203,6 +205,26 @@ def p3_warm_models():
     return [(name, *model_from_path(os.path.join(p3.WARM_RUNS, name, "final"))) for name, _, _ in p3.warm_starts()]
 
 
+def p3_variant_models(variants):
+    """(name, base, adapter, out_dir) of every trained start of each V2 construction, in warm-start order."""
+    from rl_strategy import p3
+
+    out = []
+    for variant in variants:
+        if variant == p3.V1:
+            raise SystemExit("V1 is evaluated with --p3-warm --out-dir results/P3/warm")
+        try:
+            runs, results = p3.variant_dirs(variant)
+        except ValueError as e:
+            raise SystemExit(str(e))
+        found = [n for n, _, _ in p3.warm_starts()
+                 if os.path.exists(os.path.join(runs, n, "final", "adapter_model.safetensors"))]
+        if not found:
+            raise SystemExit(f"no trained start in {runs}")
+        out += [(n, *model_from_path(os.path.join(runs, n, "final")), results) for n in found]
+    return out
+
+
 def run_out_dir(difficulty, run_dir, meta):
     """results/<d>/runs/<run>, or results/<d>/lrcal/<run> for an LR calibration run."""
     kind = "lrcal" if meta.get("purpose") == "lr_calibration" else "runs"
@@ -234,6 +256,8 @@ def main():
     parser.add_argument("--starts", action="store_true", help="add the merged starts A and B (results/<d>/rl_starts.json)")
     parser.add_argument("--blend", action="store_true", help="add every blend in runs/<d>/blend/index.json")
     parser.add_argument("--p3-warm", action="store_true", help="add every Phase 3 warm start (runs/P3/warm/*/final)")
+    parser.add_argument("--p3-variant", nargs="+", default=[],
+                        help="add every trained start of these V2 constructions (runs/P3/warm_v2/<v>/*/final)")
     parser.add_argument("--run-dir", nargs="+", default=[], help="one or more training run dirs")
     parser.add_argument("--tasks", nargs="+", choices=TASKS, required=True)
     parser.add_argument("--reward-difficulties", nargs="+", default=list(config.DIFFICULTIES),
@@ -285,6 +309,10 @@ def main():
     if args.out_dir is not None and len(args.run_dir) > 1:
         parser.error("--out-dir with several --run-dir would mix their steps; leave it out (default per run)")
     models = [(name, base, path, {"out_dir": args.out_dir}) for name, base, path in plain]
+    if args.p3_variant:
+        if args.out_dir is not None:
+            parser.error("--p3-variant writes each construction to results/P3/warm_v2/<variant>; leave out --out-dir")
+        models += [(name, base, path, {"out_dir": out}) for name, base, path, out in p3_variant_models(args.p3_variant)]
     for run_dir in args.run_dir:
         run_models, start_adapter, run_meta = expand_run_dir(run_dir)
         if run_meta.get("purpose") == "lr_calibration" and set(STRATEGY_TASKS) & set(args.tasks):
@@ -294,7 +322,7 @@ def main():
                "run_meta": run_meta, "start_adapter": start_adapter}
         models += [(name, base, path, ctx) for name, base, path in run_models]
     if not models:
-        parser.error("nothing to evaluate: give --models, --starts, --blend and/or --run-dir")
+        parser.error("nothing to evaluate: give --models, --starts, --blend, --p3-warm, --p3-variant and/or --run-dir")
 
     data = {}
     data_hashes = {}

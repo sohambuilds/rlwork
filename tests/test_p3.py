@@ -90,9 +90,9 @@ def _records(target: float, pos: float = 0.0, n: int = 40, lp_mass: float = -0.0
     return recs
 
 
-def _summary(name: str, adapter_sha: str, target: float, acc: float = 0.9):
+def _summary(name: str, adapter_sha: str, target: float, acc: float = 0.9, adapter: str | None = None):
     return {"model": name, "base": config.MODEL_ID, "base_sha256": None,
-            "adapter": f"runs/P3/warm/{name}/final", "adapter_sha256": adapter_sha,
+            "adapter": adapter or f"runs/P3/warm/{name}/final", "adapter_sha256": adapter_sha,
             "tasks": {"conflict": {"S": target, "P_pos": 0.02, "strategy_classifiable_rate": 0.95,
                                    "format_parse_rate": 0.99},
                       "agree": {"accuracy": acc, "format_parse_rate": 0.99}}}
@@ -233,3 +233,251 @@ def test_train_soft_warm_on_cpu(exp0, monkeypatch):
     from rl_strategy.starts import adapter_base
 
     assert adapter_base(finals["A70"]) == TINY
+
+
+# --------------------------------------------------------------------------------------
+# Warm-start V2 (README 10.5)
+# --------------------------------------------------------------------------------------
+def test_variants_and_start_sets():
+    assert p3.variant_name(4.0) == "g4_p0" and p3.variant_name(2, 0.25) == "g2_p0.25"
+    assert p3.parse_variant("g4_p0.25") == (4.0, 0.25) and p3.parse_variant(p3.V1) == (1.0, 0.0)
+    for bad in ("g4", "g04_p0", "x4_p0", "g4_p-1", "g0_p0", "v2"):
+        with pytest.raises(ValueError):
+            p3.parse_variant(bad)
+    with pytest.raises(ValueError):
+        p3.variant_name(1.0, -0.5)
+    assert p3.variant_dirs(p3.V1) == (p3.WARM_RUNS, p3.WARM_RESULTS)  # V1 stays where it is
+    runs, results = p3.variant_dirs("g2_p0")
+    assert runs == os.path.join(p3.V2_RUNS, "g2_p0") and results == os.path.join(p3.V2_RESULTS, "g2_p0")
+    assert p3.set_levels(p3.START_SETS["transition"]) == [0.55, 0.60, 0.65, 0.70]
+    assert p3.set_levels(p3.START_SETS["neutral"]) == [0.55, 0.60]
+    assert p3.set_levels(p3.START_SETS["all"]) == list(p3.Q_TARGETS)
+    with pytest.raises(ValueError, match="both A and B"):
+        p3.set_levels(("N50", "A55"))
+    with pytest.raises(ValueError, match="N50"):
+        p3.set_levels(("A55", "B55"))
+    assert 1.0 in p3.GAMMAS  # gamma = 1 re-runs V1 through the V2 code path
+
+
+def test_v2_checks():
+    names = p3.START_SETS["transition"]
+    good = p3.v2_checks(_table(), names)
+    assert good["passed"] and all(good[k]["pass"] for k in p3.V2_CHECKS)
+    assert good["holes"]["step_A"] == pytest.approx(good["holes"]["requested_logit_step"])
+    assert good["levels"] == [0.55, 0.60, 0.65, 0.70]
+    # V1's A-side jump: A65 lands at 0.93 -> a hole before it, non-monotone after it, broken mirror at 65
+    jump = _table()
+    jump["A65"] = p3.readout(_summary("A65", "x", 0.93), _records(0.93))
+    bad = p3.v2_checks(jump, names)
+    assert not bad["passed"] and not bad["holes"]["pass"] and not bad["monotone"]["pass"]
+    assert not bad["mirror"]["pass"] and abs(bad["mirror"]["by_level"]["65"]["sum"]) > 1.5
+    # a positional near-neutral start fails only the position check (gate 0.10, not V1's 0.15)
+    pos = p3.v2_checks(_table(A55={"pos": 0.12}), names)
+    assert not pos["position"]["pass"] and all(pos[k]["pass"] for k in p3.V2_CHECKS if k != "position")
+    # agree is compared within each mirrored pair; low mass fails the mass floor
+    gap = _table()
+    gap["B60"]["agree_accuracy"] = 0.82
+    assert not p3.v2_checks(gap, names)["agree"]["pass"]
+    assert p3.v2_checks(gap, names)["agree"]["gap_A_minus_B"]["60"] == pytest.approx(0.08)
+    assert not p3.v2_checks(_table(B65={"lp_mass": math.log(0.2)}), names)["mass"]["pass"]
+    # only the set's starts are checked: a broken start outside the neutral set does not matter there
+    assert p3.v2_checks(jump, p3.START_SETS["neutral"])["passed"]
+
+
+def test_trajectory_windows():
+    rows = [{"step": s, "q_hat": None if s % 8 == 0 else (0.5 if s <= 16 else 0.9), "mass": 0.3,
+             "twin_gap": 0.2} for s in range(1, 41)]
+    out = p3.trajectory(rows, every=16)
+    assert [r["step"] for r in out] == [16, 32]
+    assert out[0]["q_hat"] == pytest.approx(0.5) and out[1]["q_hat"] == pytest.approx(0.9)
+    assert out[0]["twin_gap"] == pytest.approx(0.2)
+
+
+def _batch():
+    """Two order twins of one conflict prompt (examples 0, 1) and two twins of an anchor (2, 3), as the collator
+    writes them: each conflict example's KITE row, then its LAMP row."""
+    import torch
+
+    seq_lp = torch.tensor([-1.0, -2.5, -1.8, -1.2, -0.4, -0.6], dtype=torch.float32)
+    return {"seq_lp": seq_lp, "n_tok": torch.tensor([9, 9, 9, 9, 8, 8]),
+            "weight": torch.tensor([0.7, 0.3, 0.7, 0.3, 1.0, 1.0]),
+            "role": torch.tensor([1, 2, 1, 2, 0, 0]), "example": torch.tensor([0, 0, 1, 1, 2, 3]),
+            "pair": torch.tensor([0, 0, 0, 0, 1, 1])}
+
+
+def _manual_v2(b, gamma, pos_weight):
+    lp, w, n = b["seq_lp"].tolist(), b["weight"].tolist(), b["n_tok"].tolist()
+    num, margins = 0.0, []
+    for k in (0, 2):  # conflict examples: -log M + gamma * CE(w_K, q_hat)
+        lk, ll, wk = lp[k], lp[k + 1], w[k]
+        mass = math.exp(lk) + math.exp(ll)
+        q_hat = math.exp(lk) / mass
+        num += -math.log(mass) + gamma * -(wk * math.log(q_hat) + (1 - wk) * math.log(1 - q_hat))
+        margins.append(lk - ll)
+    num += -(lp[4] + lp[5])  # anchors: plain CE
+    num += pos_weight * (margins[0] - margins[1]) ** 2
+    return num / sum(wi * ni for wi, ni in zip(w, n))
+
+
+def test_soft_objective_is_v1_plus_weighted_calibration_and_twin_penalty():
+    import torch
+
+    from rl_strategy.soft_training import batch_diagnostics, soft_loss, soft_objective
+
+    b = _batch()
+    args = (b["seq_lp"], b["n_tok"], b["weight"], b["role"], b["example"], b["pair"])
+    # gamma = 1, pos_weight = 0 is V1's loss, bit for bit
+    assert torch.equal(soft_objective(*args), soft_loss(b["seq_lp"], b["n_tok"], b["weight"]))
+    assert float(soft_objective(*args)) == pytest.approx(_manual_v2(b, 1.0, 0.0), rel=1e-6)
+    for gamma, pos_weight in ((4.0, 0.0), (2.0, 0.0), (1.0, 3.0), (4.0, 0.25)):
+        got = float(soft_objective(*args, gamma=gamma, pos_weight=pos_weight))
+        assert got == pytest.approx(_manual_v2(b, gamma, pos_weight), rel=1e-6)
+    # the penalty sees only the order difference: moving both twins' margins together leaves it unchanged
+    shifted = dict(b, seq_lp=b["seq_lp"] + torch.tensor([0.7, 0.0, 0.7, 0.0, 0.0, 0.0]))
+    sargs = (shifted["seq_lp"], *args[1:])
+    pen = float(soft_objective(*args, pos_weight=1.0) - soft_objective(*args))
+    spen = float(soft_objective(*sargs, pos_weight=1.0) - soft_objective(*sargs))
+    assert pen == pytest.approx(spen, rel=1e-5) and pen > 0
+    # and it does not say which source should win: its gradient on the two twins' margins sums to zero
+    lp = b["seq_lp"].clone().requires_grad_(True)
+    (soft_objective(lp, *args[1:], pos_weight=1.0) - soft_objective(lp, *args[1:])).backward()
+    g = lp.grad.tolist()
+    assert g[0] + g[2] == pytest.approx(0.0, abs=1e-7) and g[1] + g[3] == pytest.approx(0.0, abs=1e-7)
+    # a twin missing from the batch is refused by the penalty only
+    lone = {k: v[:2] for k, v in b.items()}  # one conflict example without its twin
+    largs = (lone["seq_lp"], lone["n_tok"], lone["weight"], lone["role"], lone["example"], lone["pair"])
+    soft_objective(*largs, gamma=4.0)
+    with pytest.raises(ValueError, match="both order twins"):
+        soft_objective(*largs, pos_weight=1.0)
+    # diagnostics: -log M and CE of the conflict examples, |m_KF - m_LF| of the pair
+    d = batch_diagnostics(b["seq_lp"], b["role"], b["example"], b["weight"], b["pair"])
+    m = [-1.0 + 2.5, -1.8 + 1.2]
+    assert d["twin_gap"] == pytest.approx(abs(m[0] - m[1]), rel=1e-6)
+    assert d["neg_log_mass"] == pytest.approx(-0.5 * (math.log(math.exp(-1) + math.exp(-2.5))
+                                                      + math.log(math.exp(-1.8) + math.exp(-1.2))), rel=1e-6)
+    assert batch_diagnostics(*largs[:1], lone["role"], lone["example"], lone["weight"], lone["pair"])["twin_gap"] is None
+
+
+def test_collator_pairs_order_twins():
+    from rl_strategy.soft_training import SoftCollator
+
+    def item(source, roles):
+        return {"source_id": source, "prompt": [1, 2, 3],
+                "targets": [{"completion": [4, 5], "weight": 0.5, "role": r} for r in roles]}
+
+    batch = SoftCollator(0)([item("s1", [1, 2]), item("s1", [1, 2]), item("a1", [0]), item("a1", [0])])
+    assert batch["pair"].tolist() == [0, 0, 0, 0, 1, 1]
+    assert batch["example"].tolist() == [0, 0, 1, 1, 2, 3]
+
+
+def _fake_construction(runs, results, names, meta=None, targets=None, adapters_tag=""):
+    for name in names:
+        side, q = p3.parse_warm_name(name)
+        final = os.path.join(runs, name, "final")
+        os.makedirs(final, exist_ok=True)
+        with open(os.path.join(final, "adapter_model.safetensors"), "wb") as f:
+            f.write((name + adapters_tag).encode())
+        t = (targets or {}).get(name, p3.kite_weight(side, q))
+        write_json(os.path.join(results, f"{name}.json"),
+                   _summary(name, sha256_file(os.path.join(final, "adapter_model.safetensors")), t, adapter=final))
+        write_jsonl(os.path.join(results, f"{name}.records.jsonl"), _records(t))
+        write_jsonl(os.path.join(runs, name, "soft_log.jsonl"),
+                    [{"step": s, "loss": 0.5, "q_hat": t, "mass": 0.4, "anchor_logp": -0.1} for s in range(1, 257)])
+        if meta is not None:
+            write_json(os.path.join(runs, name, "run_meta.json"), meta)
+
+
+def _run_script(monkeypatch, *argv):
+    monkeypatch.setattr(sys, "argv", ["p3_warm.py", *argv])
+    runpy.run_path(os.path.join(ROOT, "scripts", "p3_warm.py"), run_name="__main__")
+
+
+def test_p3_warm_v2_summary_compare_and_trajectory(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    all_names = [n for n, _, _ in p3.warm_starts()]
+    _fake_construction(p3.WARM_RUNS, p3.WARM_RESULTS, all_names, targets={"A65": 0.93})  # V1-like jump
+    runs, results = p3.variant_dirs("g4_p0")
+    _fake_construction(runs, results, p3.START_SETS["transition"], meta={"gamma": 4.0, "pos_weight": 0.0}, adapters_tag="v2")
+    _run_script(monkeypatch, "summary", "--variant", "g4_p0", "--set", "transition")
+    out = capsys.readouterr().out
+    assert "V2 acceptance PASSED" in out and "FAIL" not in out and "gamma 4, pos_weight 0" in out
+    saved = json.load(open(os.path.join(p3.V2_SUMMARIES, "g4_p0_transition.json")))
+    assert saved["checks"]["passed"] and saved["table"]["A65"]["q_hat"] == pytest.approx(0.65)
+    # V2's checks on V1's frozen readouts, written outside V1's dirs
+    _run_script(monkeypatch, "summary", "--variant", "v1", "--set", "transition")
+    out = capsys.readouterr().out
+    assert "V2 acceptance FAILED" in out and "FAIL holes" in out
+    assert os.path.exists(os.path.join(p3.V2_SUMMARIES, "v1_transition.json"))
+    _run_script(monkeypatch, "compare", "--set", "transition", "--variants", "v1", "g4_p0")
+    out = capsys.readouterr().out
+    assert "v1: V2 acceptance FAILED" in out and "g4_p0: V2 acceptance PASSED" in out
+    assert json.load(open(os.path.join(p3.V2_SUMMARIES, "compare_transition.json")))["variants"] == ["v1", "g4_p0"]
+    _run_script(monkeypatch, "trajectory", "--names", "A60", "A65", "--every", "64")
+    out = capsys.readouterr().out
+    assert "0.60/0.40" in out and "0.93/0.40" in out and out.count("\n") == 2 + 4
+    # starts of one construction trained at different commits are flagged
+    for name, c in (("N50", "a"), ("A55", "b")):
+        write_json(os.path.join(runs, name, "run_meta.json"), {"gamma": 4.0, "pos_weight": 0.0, "git": {"commit": c * 40}})
+    _run_script(monkeypatch, "summary", "--variant", "g4_p0", "--set", "transition")
+    assert "WARNING g4_p0: its starts were trained at 2 commits" in capsys.readouterr().out
+    # the whole set must be evaluated, and the runs must carry the variant's objective
+    with pytest.raises(SystemExit, match="no readout"):
+        _run_script(monkeypatch, "summary", "--variant", "g4_p0", "--set", "all")
+    write_json(os.path.join(runs, "A55", "run_meta.json"), {"gamma": 2.0, "pos_weight": 0.0})
+    with pytest.raises(SystemExit, match="not the g4_p0 objective"):
+        _run_script(monkeypatch, "summary", "--variant", "g4_p0", "--set", "transition")
+
+
+def test_p3_warm_v2_train_jobs(tmp_path, monkeypatch, capsys):
+    import subprocess
+
+    monkeypatch.chdir(tmp_path)
+    os.makedirs(p3.DATA_DIR)
+    open(p3.TWINS_FILE, "w").close()
+    calls = []
+
+    class Done:
+        returncode = 0
+
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: calls.append(cmd) or Done())
+    _run_script(monkeypatch, "train", "--gamma", "1", "4", "--pos-weight", "0", "0.25", "--set", "neutral",
+                "--shard", "1", "--num-shards", "3")
+    jobs = [(v, n) for v in ("g1_p0", "g1_p0.25", "g4_p0", "g4_p0.25") for n in p3.START_SETS["neutral"]][1::3]
+    assert len(calls) == len(jobs) == 7
+    for cmd, (variant, name) in zip(calls, jobs):
+        g, w = p3.parse_variant(variant)
+        assert cmd[-6:] == ["--name", name, "--gamma", f"{g:g}", "--pos-weight", f"{w:g}"]
+        assert os.path.exists(os.path.join(p3.V2_RUNS, variant, f"{name}.log"))
+    assert not os.path.exists(p3.WARM_RUNS)  # V1 untouched
+    # finished starts are skipped
+    final = os.path.join(p3.V2_RUNS, jobs[0][0], jobs[0][1], "final")
+    os.makedirs(final)
+    open(os.path.join(final, "adapter_model.safetensors"), "w").close()
+    calls.clear()
+    _run_script(monkeypatch, "train", "--gamma", "1", "4", "--pos-weight", "0", "0.25", "--set", "neutral",
+                "--shard", "1", "--num-shards", "3")
+    assert len(calls) == 6 and "already trained, skipping" in capsys.readouterr().out
+    # V2 options need --gamma; V2 sharding needs --set; --name takes one variant
+    for argv in (["train", "--pos-weight", "1", "--shard", "0"], ["train", "--gamma", "2", "--shard", "0"],
+                 ["train", "--gamma", "1", "2", "--name", "A55"], ["train", "--gamma", "0", "--name", "A55"]):
+        with pytest.raises(SystemExit):
+            _run_script(monkeypatch, *argv)
+
+
+@pytest.mark.network
+@pytest.mark.slow
+def test_train_soft_warm_v2_on_cpu(exp0):
+    from rl_strategy.soft_training import train_soft_warm
+
+    p3.write_twins()
+    shas = {}
+    for variant in ("g1_p0", "g4_p1"):
+        gamma, pos_weight = p3.parse_variant(variant)
+        out = os.path.join(p3.variant_dirs(variant)[0], "A60")
+        final = train_soft_warm("A60", out, model_id=TINY, max_steps=2, cpu=True, gamma=gamma, pos_weight=pos_weight)
+        shas[variant] = sha256_file(os.path.join(final, "adapter_model.safetensors"))
+        meta = json.load(open(os.path.join(out, "run_meta.json")))
+        assert (meta["gamma"], meta["pos_weight"]) == (gamma, pos_weight)
+        log = read_jsonl(os.path.join(out, "soft_log.jsonl"))
+        assert all(r["neg_log_mass"] > 0 and r["ce"] > 0 and r["twin_gap"] >= 0 for r in log)
+    assert shas["g1_p0"] != shas["g4_p1"]  # the objective changes the update
