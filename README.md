@@ -1165,6 +1165,33 @@ Step 1:
 uv run python scripts/p3_warm.py trajectory --names N50 A60 A65 B60 B65 B70
 ```
 
+**Step 1 result (2026-12-13).** V1 training-batch q̂ / mass, mean over 16-step windows (selected windows; each
+pass is 128 steps). Targets: N50 0.50, A60 0.60, A65 0.65, B60 0.40, B65 0.35, B70 0.30.
+
+| step | N50 | A60 | A65 | B60 | B65 | B70 |
+|---|---|---|---|---|---|---|
+| 16 | 0.54 / 0.12 | 0.59 / 0.12 | 0.60 / 0.14 | 0.49 / 0.13 | 0.48 / 0.13 | 0.48 / 0.14 |
+| 32 | 0.51 / 0.13 | 0.78 / 0.19 | 0.86 / 0.21 | 0.28 / 0.21 | 0.18 / 0.23 | 0.14 / 0.29 |
+| 48 | 0.59 / 0.20 | 0.89 / 0.27 | 0.92 / 0.29 | 0.11 / 0.28 | 0.08 / 0.32 | 0.04 / 0.42 |
+| 64 | 0.45 / 0.20 | 0.68 / 0.24 | 0.96 / 0.34 | 0.14 / 0.23 | 0.13 / 0.28 | 0.01 / 0.36 |
+| 112 | 0.53 / 0.26 | 0.62 / 0.28 | 0.92 / 0.35 | 0.39 / 0.27 | 0.22 / 0.28 | 0.02 / 0.33 |
+| 128 | 0.50 / 0.25 | 0.63 / 0.25 | 0.92 / 0.35 | 0.31 / 0.26 | 0.28 / 0.28 | 0.04 / 0.43 |
+| 256 | 0.47 / 0.37 | 0.57 / 0.36 | 0.90 / 0.45 | 0.36 / 0.37 | 0.24 / 0.42 | 0.07 / 0.49 |
+
+* **A65 tips early**, within steps 17–48 (q̂ 0.60 → 0.86 → 0.92), and stays committed (0.78–0.98) to the end.
+* **M rises as it tips:** 0.14 → 0.21 → 0.29 against N50's 0.12 → 0.13 → 0.20. A65 keeps a lead of 0.07–0.14 over
+  N50 in every later window.
+* **Every directional start overshoots first, in the same window.** At step 48, A60 is at 0.89, B60 at 0.11 and
+  B65 at 0.08, each with a similar mass gain. A60, B60 and B65 then return towards their targets during the rest of
+  pass 1, and their mass lead disappears (at step 112 they are within 0.03 of N50). A65 and B70 never return, and
+  keep their lead.
+* Window noise: N50 ranges 0.43–0.59.
+
+**Reading.** The committed state is not reached by slow drift. Every directional start enters it early, while mass
+is still low (0.2–0.3), and the outcome is whether the start climbs back out: the 0.60 starts do, A65 and B70 do
+not. This is consistent with the mass-vs-calibration explanation and adds path dependence. Step 4 should show
+whether γ prevents the early overshoot or only lets a start recover from it.
+
 Step 2:
 
 ```bash
