@@ -740,7 +740,7 @@ Manifest sha256: *(pending)*.
 | 0 | freeze Experiment 0; Phase 1 pre-registration | no | done (digests deferred while exploratory) |
 | 1 | response curves on Experiment 0 ([docs/P1_spec.md](docs/P1_spec.md)) | no | done and frozen (10.4) |
 | 2 | mechanism matrix (below; primary outcome in 10.4) | yes | in progress, parallel with 3 |
-| 3 | soft-label intermediate starts (10.2); the m0 → m_T mapping measured directly, held-out q levels designated before training (10.4); GRPO and SFT | yes | V1 warm starts failed the continuum checks (10.2; frozen as a diagnostic, not used); V2 construction experiment built (10.5); RL not launched |
+| 3 | soft-label intermediate starts (10.2); the m0 → m_T mapping measured directly, held-out q levels designated before training (10.4); GRPO and SFT | yes | V1 warm starts failed the continuum checks (10.2; frozen as a diagnostic, not used); V2 construction (10.5): γ removes the jump but costs mass, no variant passes yet; step 5 (advisor) = the γ {2, 3, 4} × λ {0, 0.25, 1, 4, 16} grid on the transition set, with a training-time probe, built; RL not launched |
 | 4 | generality: second task, Qwen3.5-4B, a non-Qwen model, another RL algorithm, reversal | yes | after 3 |
 
 **Phase 2: the mechanism matrix.** Every arm runs from the Experiment 0 starts, with their data, LoRA init, LR and
@@ -1125,12 +1125,13 @@ loss keeps V1's token-weighted denominator. γ = 1, λ = 0 is V1 exactly; a test
 2. Freeze V1.
 3. Build the weighted-calibration loss (done).
 4. Run γ ∈ {1, 2, 4} on the transition set: N50 and A/B at 55, 60, 65 and 70.
-   * γ = 1 re-runs V1 through the V2 code path, which measures how reproducible the tipping is.
-   * If `g1_p0` A65 comes out mixed where V1's A65 committed, the transition is sensitive to the trajectory.
-5. At the best γ, run λ ∈ {0.25, 1, 4, 16} on N50 and A/B at 55 and 60. Pick the smallest λ that gives P_pos ≤ 0.10
-   (preferably ≤ 0.05) without moving q̂ materially.
-6. Combine both fixes on the transition set.
-7. Only then train all 15 starts with the frozen V2 objective.
+   * γ = 1 re-runs V1 through the V2 code path. Training is deterministic (fixed init, fixed order, no sampling),
+     so this checks the code path only; it says nothing about how reproducible the tipping is (step 4 result).
+5. *(Revised by the advisor on 2026-12-13, after step 4.)* The grid γ ∈ {2, 3, 4} × λ ∈ {0, 0.25, 1, 4, 16} on the
+   transition set, to find the frontier between calibration, position invariance and mass. Selection is by the
+   gates, then the smallest λ, then the smallest γ. Near-passing candidates are judged on their trajectories too.
+6. Folded into step 5, which already trains on the transition set.
+7. Only once one configuration passes cleanly: train all 15 starts with the frozen V2 objective.
 
 Within a variant, finished starts are skipped. Steps 6 and 7 therefore reuse the starts that the same objective has
 already trained. The summary warns if one variant's starts were trained at different commits.
@@ -1146,18 +1147,19 @@ already trained. The summary warns if one variant's starts were trained at diffe
   at all, Phase 3 becomes a basin-of-attraction experiment rather than a smooth amplification law: it asks where the
   model snaps from mixed or positional behaviour to a committed source. Not before.
 
-**Acceptance before Phase 3** (`p3_warm.py summary --variant V --set S`). Numbers marked * are provisional, for the
-advisor to confirm.
+**Acceptance before Phase 3** (`p3_warm.py summary --variant V --set S`). I proposed the hole, mirror and mass
+numbers; the advisor kept every gate on 2026-12-13, including mass ≥ 0.25. They do not change after step 5's
+results are seen.
 
 | check | condition |
 |---|---|
 | position | max(teacher-forced, sampled) P_pos ≤ 0.10 for every start (≤ 0.05 preferred) |
 | monotone | the measured margin rises from N50 along A and falls from N50 along B |
-| holes* | each margin step between adjacent levels exceeds the requested logit step by at most 1.0 nat (V1's A60 → A65 step was 3.33 against a requested 0.21) |
-| mirror* | \|m_A + m_B\| ≤ max(0.25 · (\|m_A\| + \|m_B\|) / 2, 0.25 nat) at each level |
+| holes | each margin step between adjacent levels exceeds the requested logit step by at most 1.0 nat (V1's A60 → A65 step was 3.33 against a requested 0.21) |
+| mirror | \|m_A + m_B\| ≤ max(0.25 · (\|m_A\| + \|m_B\|) / 2, 0.25 nat) at each level |
 | agree | \|acc(A_q) − acc(B_q)\| ≤ 0.05 at each level; the gap to N50 is reported |
-| parse | ≥ 0.90 |
-| mass* | ≥ 0.25 (V1 ranged 0.29–0.62) |
+| parse | ≥ 0.90 (the advisor asks for "essentially perfect"; `grid` prints the lowest rate) |
+| mass | ≥ 0.25 (V1 ranged 0.29–0.62). Low mass is not cosmetic: at M = 0.12, a nominal 60/40 start puts about 7% and 5% of its probability on the two strategies, and most of it on neither |
 
 Step 1:
 
@@ -1242,12 +1244,126 @@ uv run python scripts/p3_warm.py trajectory --variant g4_p0 --names N50 A60 A65 
 `compare` prints q̂, margin, mass, P_pos and agree accuracy for each start under each variant. It then gives each
 variant's acceptance checks and writes `results/P3/warm_v2/summaries/compare_transition.json`.
 
-Steps 5–7 use the same commands with the chosen γ (written G below; the exact commands are given once G is known):
+**Step 4 result (2026-12-13).** Readouts, q̂ / mass / P_pos (P_pos = max of teacher-forced and sampled):
 
-* step 5: `train --gamma G --pos-weight 0.25 1 4 16 --set neutral`, then `evaluate.py --p3-variant gG_p0.25 gG_p1
-  gG_p4 gG_p16`, then `compare --set neutral --variants gG_p0 gG_p0.25 gG_p1 gG_p4 gG_p16`;
-* step 6: `train --gamma G --pos-weight L --set transition`, then `summary --variant gG_pL --set transition`;
-* step 7: the same with `--set all`.
+| start | q | V1 (= `g1_p0`) | `g2_p0` | `g4_p0` |
+|---|---|---|---|---|
+| N50 | 0.50 | 0.496 / 0.344 / 0.214 | 0.512 / 0.264 / 0.119 | 0.500 / 0.186 / 0.028 |
+| A55 | 0.55 | 0.544 / 0.359 / 0.230 | 0.554 / 0.299 / 0.182 | 0.518 / 0.205 / 0.062 |
+| B55 | 0.45 | 0.424 / 0.324 / 0.072 | 0.492 / 0.251 / 0.372 | 0.461 / 0.120 / 0.117 |
+| A60 | 0.60 | 0.571 / 0.311 / 0.209 | 0.567 / 0.314 / 0.082 | 0.585 / 0.175 / 0.046 |
+| B60 | 0.40 | 0.324 / 0.292 / 0.166 | 0.450 / 0.257 / 0.338 | 0.373 / 0.172 / 0.045 |
+| A65 | 0.65 | 0.928 / 0.446 / 0.049 | 0.597 / 0.263 / 0.188 | 0.607 / 0.141 / 0.028 |
+| B65 | 0.35 | 0.240 / 0.314 / 0.088 | 0.367 / 0.305 / 0.378 | 0.382 / 0.179 / 0.003 |
+| A70 | 0.70 | 0.930 / 0.502 / 0.038 | 0.627 / 0.253 / 0.158 | 0.686 / 0.180 / 0.119 |
+| B70 | 0.30 | 0.155 / 0.408 / 0.019 | 0.287 / 0.302 / 0.097 | 0.342 / 0.175 / 0.127 |
+
+Acceptance (`compare --set transition`):
+
+| check | V1 / `g1_p0` | `g2_p0` | `g4_p0` |
+|---|---|---|---|
+| monotone | PASS | FAIL: A55 → A60 −0.02 | FAIL: B60 → B65 +0.01 |
+| holes | FAIL: A60 → A65 3.33 | PASS | PASS |
+| mirror | FAIL at every level but 55 | FAIL at 55, 65, 70 | FAIL at 70 only (+0.30, tolerance 0.27) |
+| position | FAIL (worst 0.230) | FAIL (B55, B60, B65 0.34–0.38) | FAIL (B70 0.127, A70 0.119, B55 0.117; rest ≤ 0.062) |
+| agree | FAIL (60: +0.113) | FAIL (60: +0.060, 65: +0.057) | FAIL (65: +0.089, 70: +0.069) |
+| parse | PASS | PASS | PASS |
+| mass | PASS (≥ 0.292) | PASS (≥ 0.251) | FAIL (0.120–0.205) |
+
+1. **`g1_p0` reproduces V1 bit for bit**, in every readout and every training window. It confirms the code path,
+   not the robustness of the tipping; that would need a perturbed run (another data order or LoRA init).
+2. **γ removes the jump.** A65 0.928 → 0.597 (γ = 2) and 0.607 (γ = 4); A70 0.930 → 0.627 and 0.686. The margin
+   steps are even at both (holes pass).
+3. **γ prevents the overshoot rather than allowing recovery.** At γ = 4, A65's training q̂ stays within 0.54–0.71
+   and B70's within 0.23–0.36 for the whole run; neither ever commits.
+4. **The predicted mass signature holds.** At γ = 2, A60, already mixed under V1, keeps its mass (0.311 → 0.314).
+   The starts V1 committed fall to the mixed level: A65 0.446 → 0.263, A70 0.502 → 0.253, B70 0.408 → 0.302. The
+   smoothing costs mass, as the mass-vs-calibration explanation requires.
+5. **γ also removes the near-neutral position bias, and at N50 the mass goes with it:** P_pos 0.214 → 0.119 → 0.028,
+   mass 0.344 → 0.264 → 0.186. One reading is that a positional policy is a second way to buy mass: commit on each
+   example and let the order choose. It is not general: at γ = 2 the B side is positional with low mass.
+6. **Neither variant passes.** γ = 4 has the right shape (holes; mirror except 70, by 0.03; position worst 0.127),
+   but mass is 0.12–0.21 everywhere, and B65 and B70 lose agree accuracy (0.543 and 0.535 against N50's 0.592), the
+   competence cost expected from Adam's rescaling. γ = 2 keeps mass at or above 0.25 but fails position and mirror.
+
+**Advisor's reading of step 4 (2026-12-13).** The mass-vs-calibration explanation is strongly supported, though
+not necessarily complete. V1 commits and gains mass; raising the calibration weight removes the commitment; exactly
+the formerly committed starts lose mass; γ = 4 prevents the transition throughout training rather than reversing it
+at the end; and N50 trades position for mass as γ rises. A broader working hypothesis: the model has several cheap
+ways to concentrate its computation on one answer pathway, source commitment or a positional heuristic, and these
+raise the mass on legitimate answers. Strong calibration pressure blocks them, at a cost in competence and mass.
+That position is one of these mass strategies stays a secondary hypothesis, because of the B-side counterexamples.
+
+**Step 5 (advisor, 2026-12-13): the (γ, λ) grid on the transition set.** It replaces my proposal of λ at γ = 2 only.
+It looks for the frontier between calibration, position invariance and mass, and it is the last attempt with this
+family of objectives.
+
+* **Grid:** γ ∈ {2, 3, 4} × λ ∈ {0, 0.25, 1, 4, 16}. `g2_p0` and `g4_p0` exist; `g3_p0` is γ = 3's baseline. That is
+  13 new variants, 117 runs. γ = 3 is there because the useful point may lie between γ = 2 (mass, but positional) and
+  γ = 4 (order-invariant, but no mass).
+* **Gates:** separate, with no combined score, and unchanged (the table above). Mass ≥ 0.25 stays the main gate. A
+  variant that fails only on mass, with mass in [0.20, 0.25), may be kept as an explicitly labelled exploratory
+  backup if nothing passes. The gate is not lowered after seeing results.
+* **Selection:** pass every gate; then the smallest λ; then the smallest γ, the least artificial constraint that
+  manufactures the starts. If γ = 2, λ = 4 and γ = 3, λ = 1 both pass, γ = 3, λ = 1 is chosen. `p3_warm.py grid`
+  applies this rule and lists the backups and the near-passing variants (one gate failed).
+* **Trajectories of the close candidates.** Two endpoints can look alike and be different learned states. Wanted:
+  q̂ approaching its target smoothly, mass stable or rising gradually, position falling gradually. Not wanted: q̂
+  committing to 0.98 and later pulled back to 0.65 by λ.
+* **The probe (built 2026-12-13).** Every run trained from now on logs `probe.jsonl`: at step 0 and every 16 steps, in
+  eval mode and without gradients, the teacher-forced q̂, margin, mass and position (the readout's teacher-forced
+  P_pos) on a frozen probe set of 128 held-out `conflict_eval` prompts (the first 64 in each cue order).
+  * It only reads the model. A CPU test checks that the trained adapter is bit-identical with and without it.
+  * `g2_p0` and `g4_p0` predate it, so they have only the training-batch q̂ and mass.
+* **If nothing passes,** stop tuning this objective family: no λ = 64, longer training or other LoRA ranks. The
+  finding would then be that, under this model and training budget, two calibrated source policies, substantial
+  mass on both valid answers and no positional shortcut are mutually difficult objectives. The next step would be
+  either a fundamentally different construction or the basin / phase-transition question: why the model prefers
+  committed computational strategies.
+* **Step 7** (all 15 starts) only after one configuration passes cleanly.
+
+Step 5 training. Each GPU trains 39 runs (the existing `g2_p0` and `g4_p0` starts are skipped); within each shard
+the γ = 2 variants come first, then γ = 3, then γ = 4:
+
+```bash
+CUDA_VISIBLE_DEVICES=0 nohup uv run python scripts/p3_warm.py train --gamma 2 3 4 --pos-weight 0 0.25 1 4 16 --set transition --shard 0 --num-shards 3 > runs/P3/warm_v2/train_grid_0.log 2>&1 &
+```
+
+```bash
+CUDA_VISIBLE_DEVICES=1 nohup uv run python scripts/p3_warm.py train --gamma 2 3 4 --pos-weight 0 0.25 1 4 16 --set transition --shard 1 --num-shards 3 > runs/P3/warm_v2/train_grid_1.log 2>&1 &
+```
+
+```bash
+CUDA_VISIBLE_DEVICES=2 nohup uv run python scripts/p3_warm.py train --gamma 2 3 4 --pos-weight 0 0.25 1 4 16 --set transition --shard 2 --num-shards 3 > runs/P3/warm_v2/train_grid_2.log 2>&1 &
+```
+
+Evaluation, after all three have finished:
+
+```bash
+CUDA_VISIBLE_DEVICES=0 nohup uv run python scripts/evaluate.py --difficulty L3 --p3-variant g2_p0.25 g2_p1 g2_p4 g2_p16 g3_p0 g3_p0.25 g3_p1 g3_p4 g3_p16 g4_p0.25 g4_p1 g4_p4 g4_p16 --tasks conflict agree logprob --agree-samples 8 --shard 0 --num-shards 3 > results/P3/warm_v2/eval_grid_0.log 2>&1 &
+```
+
+```bash
+CUDA_VISIBLE_DEVICES=1 nohup uv run python scripts/evaluate.py --difficulty L3 --p3-variant g2_p0.25 g2_p1 g2_p4 g2_p16 g3_p0 g3_p0.25 g3_p1 g3_p4 g3_p16 g4_p0.25 g4_p1 g4_p4 g4_p16 --tasks conflict agree logprob --agree-samples 8 --shard 1 --num-shards 3 > results/P3/warm_v2/eval_grid_1.log 2>&1 &
+```
+
+```bash
+CUDA_VISIBLE_DEVICES=2 nohup uv run python scripts/evaluate.py --difficulty L3 --p3-variant g2_p0.25 g2_p1 g2_p4 g2_p16 g3_p0 g3_p0.25 g3_p1 g3_p4 g3_p16 g4_p0.25 g4_p1 g4_p4 g4_p16 --tasks conflict agree logprob --agree-samples 8 --shard 2 --num-shards 3 > results/P3/warm_v2/eval_grid_2.log 2>&1 &
+```
+
+The gates of all 15 variants and the selection (writes `results/P3/warm_v2/summaries/grid_transition.json`):
+
+```bash
+uv run python scripts/p3_warm.py grid --set transition
+```
+
+Then the trajectories of the chosen and near-passing variants, for example:
+
+```bash
+uv run python scripts/p3_warm.py trajectory --variant g3_p1 --set transition
+```
+
+`compare --set transition --variants ...` still gives the per-start numbers of any subset.
 
 ## Diagnostics
 

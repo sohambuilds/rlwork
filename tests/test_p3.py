@@ -284,6 +284,54 @@ def test_v2_checks():
     assert p3.v2_checks(jump, p3.START_SETS["neutral"])["passed"]
 
 
+def _checks_failing(*gates, mass=None):
+    """v2_checks over the transition set of a construction that fails exactly `gates` (mass: its lowest mass)."""
+    names = p3.START_SETS["transition"]
+    table = _table()
+    if "position" in gates:
+        table = _table(A55={"pos": 0.3})
+    if "mass" in gates or mass is not None:
+        table["B65"] = p3.readout(_summary("B65", "x", 0.35), _records(0.35, lp_mass=math.log(mass or 0.1)))
+    checks = p3.v2_checks(table, names)
+    assert p3.failed_gates(checks) == list(gates)
+    return checks
+
+
+def test_select_construction():
+    # the advisor's example: g2_p4 and g3_p1 pass, g4_p0.25 fails mass -> g3_p1 (less positional regularisation)
+    pick = p3.select_construction({"g2_p4": _checks_failing(), "g3_p1": _checks_failing(),
+                                   "g4_p0.25": _checks_failing("mass"), "g2_p0": _checks_failing("position")})
+    assert pick["passing"] == ["g3_p1", "g2_p4"] and pick["chosen"] == "g3_p1"
+    assert pick["failed"]["g2_p0"] == ["position"] and pick["backup"] is None
+    assert pick["near_passing"] == ["g2_p0", "g4_p0.25"]
+    # at equal pos_weight the smaller gamma wins
+    assert p3.select_construction({"g4_p1": _checks_failing(), "g2_p1": _checks_failing()})["chosen"] == "g2_p1"
+    # nothing passes: a mass-only failure with mass >= 0.20 is the labelled exploratory backup; below 0.20 it is not
+    pick = p3.select_construction({"g3_p1": _checks_failing("mass", mass=0.22), "g2_p0.25": _checks_failing("mass"),
+                                   "g4_p0": _checks_failing("position", "mass", mass=0.22)})
+    assert pick["chosen"] is None and pick["backups"] == ["g3_p1"] and pick["backup"] == "g3_p1"
+    assert pick["near_passing"] == ["g2_p0.25", "g3_p1"]
+    assert p3.STEP5_GAMMAS == (2.0, 3.0, 4.0) and p3.STEP5_POS_WEIGHTS == (0.0, 0.25, 1.0, 4.0, 16.0)
+    assert p3.V2_MIN_MASS == 0.25  # the main gate stays (advisor 2026-12-13)
+
+
+def test_teacher_forced_and_probe_rows():
+    recs = _records(0.6, pos=0.2, lp_mass=math.log(0.5))
+    tf = p3.teacher_forced(recs)
+    assert tf["q_hat"] == pytest.approx(0.6) and tf["q_hat_pos"] == pytest.approx(0.2)
+    assert tf["mass"] == pytest.approx(0.5)
+    assert {k: v for k, v in p3.readout(_summary("A60", "x", 0.6), recs).items() if k in tf} == tf
+    with pytest.raises(ValueError, match="both cue orders"):
+        p3.teacher_forced([r for r in recs if r["order"] == "KL"])
+    rows = [{"id": f"c{i}", "order": "KL" if i % 3 else "LK"} for i in range(300)]
+    probe = p3.probe_rows(rows)
+    assert len(probe) == 2 * p3.PROBE_PER_ORDER
+    assert [r["id"] for r in probe[:p3.PROBE_PER_ORDER]] == [r["id"] for r in rows if r["order"] == "KL"][:64]
+    assert all(r["order"] == "LK" for r in probe[p3.PROBE_PER_ORDER:])
+    with pytest.raises(ValueError, match="64 LK rows"):
+        p3.probe_rows(rows[:150])
+
+
 def test_trajectory_windows():
     rows = [{"step": s, "q_hat": None if s % 8 == 0 else (0.5 if s <= 16 else 0.9), "mass": 0.3,
              "twin_gap": 0.2} for s in range(1, 41)]
@@ -414,7 +462,8 @@ def test_p3_warm_v2_summary_compare_and_trajectory(tmp_path, monkeypatch, capsys
     assert json.load(open(os.path.join(p3.V2_SUMMARIES, "compare_transition.json")))["variants"] == ["v1", "g4_p0"]
     _run_script(monkeypatch, "trajectory", "--names", "A60", "A65", "--every", "64")
     out = capsys.readouterr().out
-    assert "0.60/0.40" in out and "0.93/0.40" in out and out.count("\n") == 2 + 4
+    assert "0.60/0.40" in out and "0.93/0.40" in out and out.count("\n") == 2 + 4 + 1
+    assert out.splitlines()[-1] == "no probe.jsonl (trained before the probe existed)"
     # starts of one construction trained at different commits are flagged
     for name, c in (("N50", "a"), ("A55", "b")):
         write_json(os.path.join(runs, name, "run_meta.json"), {"gamma": 4.0, "pos_weight": 0.0, "git": {"commit": c * 40}})
@@ -426,6 +475,40 @@ def test_p3_warm_v2_summary_compare_and_trajectory(tmp_path, monkeypatch, capsys
     write_json(os.path.join(runs, "A55", "run_meta.json"), {"gamma": 2.0, "pos_weight": 0.0})
     with pytest.raises(SystemExit, match="not the g4_p0 objective"):
         _run_script(monkeypatch, "summary", "--variant", "g4_p0", "--set", "transition")
+
+
+def test_p3_warm_grid_and_probe_trajectory(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    names = p3.START_SETS["transition"]
+    for variant in ("g2_p0", "g2_p1", "g3_p0", "g3_p1"):
+        gamma, pos_weight = p3.parse_variant(variant)
+        runs, results = p3.variant_dirs(variant)
+        _fake_construction(runs, results, names, meta={"gamma": gamma, "pos_weight": pos_weight},
+                           targets={"A65": 0.93} if variant == "g2_p0" else None, adapters_tag=variant)
+    _run_script(monkeypatch, "grid", "--set", "transition", "--gamma", "2", "3", "--pos-weight", "0", "1")
+    out = capsys.readouterr().out
+    # g2_p0 jumps; of the three that pass, pos_weight 0 beats the smaller gamma
+    assert "passing every gate: ['g3_p0', 'g2_p1', 'g3_p1']" in out and "chosen: g3_p0" in out
+    assert "FAIL*" in out and "near-passing (one gate fails; inspect their trajectories): none" in out
+    saved = json.load(open(os.path.join(p3.V2_SUMMARIES, "grid_transition.json")))
+    assert saved["selection"]["chosen"] == "g3_p0" and set(saved["checks"]) == {"g2_p0", "g2_p1", "g3_p0", "g3_p1"}
+    # the whole grid must be evaluated
+    with pytest.raises(SystemExit, match="no readout"):
+        _run_script(monkeypatch, "grid", "--set", "transition", "--gamma", "2", "4", "--pos-weight", "0")
+    # trajectory over a set, with the probe table when the runs have probe logs
+    runs = p3.variant_dirs("g3_p0")[0]
+    _run_script(monkeypatch, "trajectory", "--variant", "g3_p0", "--set", "transition", "--every", "128")
+    assert "no probe.jsonl" in capsys.readouterr().out
+    write_jsonl(os.path.join(runs, "N50", "probe.jsonl"),
+                [{"step": s, "n": 128, "q_hat": 0.5, "mass": 0.3, "q_hat_pos": 0.04} for s in (0, 16)])
+    _run_script(monkeypatch, "trajectory", "--variant", "g3_p0", "--set", "transition", "--every", "128")
+    out = capsys.readouterr().out
+    assert "held-out probe (128 conflict_eval prompts" in out and "0.50/0.30/0.04" in out
+    assert out.splitlines()[-1].startswith("16") and out.splitlines()[-1].count("-") == len(names) - 1
+    for argv in (["trajectory", "--variant", "g3_p0"],
+                 ["trajectory", "--variant", "g3_p0", "--set", "transition", "--names", "N50"]):
+        with pytest.raises(SystemExit):
+            _run_script(monkeypatch, *argv)
 
 
 def test_p3_warm_v2_train_jobs(tmp_path, monkeypatch, capsys):
@@ -481,3 +564,37 @@ def test_train_soft_warm_v2_on_cpu(exp0):
         log = read_jsonl(os.path.join(out, "soft_log.jsonl"))
         assert all(r["neg_log_mass"] > 0 and r["ce"] > 0 and r["twin_gap"] >= 0 for r in log)
     assert shas["g1_p0"] != shas["g4_p1"]  # the objective changes the update
+
+
+@pytest.mark.network
+@pytest.mark.slow
+def test_position_probe_reads_without_changing_training(exp0):
+    """The probe logs the held-out readout at step 0, every `every` steps and at the end, and the trained adapter is
+    bit-identical with and without it."""
+    from rl_strategy.soft_training import train_soft_warm
+
+    p3.write_twins()
+    shas = {}
+    for tag, every in (("probe", 1), ("none", None)):
+        out = os.path.join(p3.variant_dirs("g2_p1")[0] + "_" + tag, "A60")
+        final = train_soft_warm("A60", out, model_id=TINY, max_steps=3, cpu=True, gamma=2.0, pos_weight=1.0,
+                                probe_every=every)
+        shas[tag] = sha256_file(os.path.join(final, "adapter_model.safetensors"))
+        meta = json.load(open(os.path.join(out, "run_meta.json")))
+        if every is None:
+            assert meta["probe"] is None and not os.path.exists(os.path.join(out, "probe.jsonl"))
+            continue
+        assert meta["probe"]["n"] == 2 * p3.PROBE_PER_ORDER and meta["probe"]["every"] == 1
+        assert meta["probe"]["sha256"] == sha256_file(p3.PROBE_FILE)
+        rows = read_jsonl(os.path.join(out, "probe.jsonl"))
+        assert [r["step"] for r in rows] == [0, 1, 2, 3]
+        assert all(0 < r["q_hat"] < 1 and 0 < r["mass"] <= 1 and 0 <= r["q_hat_pos"] < 1 for r in rows)
+        assert rows[0] != rows[-1]  # it sees the model change
+    assert shas["probe"] == shas["none"]
+    # the interval-16 default probes step 0 and the last step of a short run
+    out = os.path.join(p3.variant_dirs("g2_p1")[0], "B55")
+    train_soft_warm("B55", out, model_id=TINY, max_steps=2, cpu=True, gamma=2.0, pos_weight=1.0)
+    assert [r["step"] for r in read_jsonl(os.path.join(out, "probe.jsonl"))] == [0, 2]
+    with pytest.raises(FileNotFoundError, match="probe set"):
+        train_soft_warm("A55", os.path.join(p3.variant_dirs("g2_p1")[0], "A55"), model_id=TINY, max_steps=1,
+                        cpu=True, probe_path="data/missing.jsonl")

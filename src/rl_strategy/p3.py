@@ -206,24 +206,21 @@ def logaddexp(a: float, b: float) -> float:
     return hi + math.log(math.exp(a - hi) + math.exp(b - hi))
 
 
-def readout(summary: dict, records: list[dict]) -> dict:
-    """The section 10.2 measurements of one start from its evaluate.py summary and records (conflict_eval: equal
-    token length answers; teacher-forced on the answer string, as in Experiment 0).
+def teacher_forced(lp: list[dict]) -> dict:
+    """The teacher-forced part of the readout from conflict log-prob items ('order', 'lp_kite', 'lp_lamp'):
 
         q_hat      mean over prompts of P(y_K) / (P(y_K) + P(y_L))
         margin     mean log P(y_K) - log P(y_L)    (m0 of Phase 3)
         mass       mean P(y_K) + P(y_L)
         q_hat_pos  |q_hat on KITE-first prompts - q_hat on LAMP-first prompts| (teacher-forced P_pos)
-        S, P_pos   sampled, order-balanced (as in Experiment 0)
     """
-    lp = [r for r in records if r.get("task") == "logprob_conflict"]
     if not lp:
-        raise ValueError("no logprob_conflict records: evaluate with --tasks logprob")
+        raise ValueError("no conflict log-prob items")
     q_hat = [_sigmoid(r["lp_kite"] - r["lp_lamp"]) for r in lp]
     by_order = {o: _mean(_sigmoid(r["lp_kite"] - r["lp_lamp"]) for r in lp if r["order"] == o) for o in ORDERS}
+    if None in by_order.values():
+        raise ValueError("teacher-forced position needs prompts in both cue orders")
     log_mass = [logaddexp(r["lp_kite"], r["lp_lamp"]) for r in lp]
-    tasks = summary["tasks"]
-    conflict, agree = tasks.get("conflict", {}), tasks.get("agree", {})
     return {
         "n": len(lp),
         "q_hat": _mean(q_hat),
@@ -235,6 +232,21 @@ def readout(summary: dict, records: list[dict]) -> dict:
         "margin_median": _median([r["lp_kite"] - r["lp_lamp"] for r in lp]),
         "mass": _mean(math.exp(x) for x in log_mass),
         "mass_median": math.exp(_median(log_mass)),
+    }
+
+
+def readout(summary: dict, records: list[dict]) -> dict:
+    """The section 10.2 measurements of one start from its evaluate.py summary and records (conflict_eval: equal
+    token length answers; teacher-forced on the answer string, as in Experiment 0): teacher_forced() on the
+    logprob_conflict records, plus the sampled S and P_pos (order-balanced, as in Experiment 0), agree accuracy
+    and parse rates."""
+    lp = [r for r in records if r.get("task") == "logprob_conflict"]
+    if not lp:
+        raise ValueError("no logprob_conflict records: evaluate with --tasks logprob")
+    tasks = summary["tasks"]
+    conflict, agree = tasks.get("conflict", {}), tasks.get("agree", {})
+    return {
+        **teacher_forced(lp),
         "S": conflict.get("S"),
         "P_pos": conflict.get("P_pos"),
         "classifiable": conflict.get("strategy_classifiable_rate"),
@@ -319,7 +331,10 @@ V2_RUNS = os.path.join("runs", "P3", "warm_v2")
 V2_RESULTS = os.path.join("results", "P3", "warm_v2")
 V2_SUMMARIES = os.path.join(V2_RESULTS, "summaries")
 GAMMAS = (1.0, 2.0, 4.0)  # step 4, on the transition set (gamma = 1 re-runs V1 through the V2 code path)
-POS_WEIGHTS = (0.25, 1.0, 4.0, 16.0)  # step 5, at the chosen gamma, on the neutral set
+POS_WEIGHTS = (0.25, 1.0, 4.0, 16.0)
+# Step 5 (advisor 2026-12-13): the full grid on the transition set, the final attempt with this objective family.
+STEP5_GAMMAS = (2.0, 3.0, 4.0)
+STEP5_POS_WEIGHTS = (0.0, *POS_WEIGHTS)
 START_SETS = {
     "transition": ("N50", "A55", "B55", "A60", "B60", "A65", "B65", "A70", "B70"),
     "neutral": ("N50", "A55", "B55", "A60", "B60"),
@@ -327,7 +342,8 @@ START_SETS = {
 }
 # V2 acceptance (advisor): P_pos <= 0.10 for every start; a monotone measured-margin continuum with no large hole;
 # A/B margins mirrored once the sign is oriented; mirrored A/B agree accuracy within 0.05; healthy parse and mass.
-# The hole, mirror and mass numbers below are provisional (proposed, for the advisor to confirm).
+# The hole, mirror and mass numbers were proposed by me and kept by the advisor on 2026-12-13 ("retain the existing
+# gates including mass >= 0.25"). They are not changed after seeing step 5's results.
 V2_P_POS_MAX = 0.10
 V2_MAX_EXCESS_STEP = 1.0  # nats: a margin step between adjacent levels may exceed the requested logit step by this
 V2_MIRROR_REL = 0.25  # |m_A + m_B| <= max(V2_MIRROR_REL * (|m_A| + |m_B|) / 2, V2_MIRROR_FLOOR)
@@ -425,7 +441,62 @@ def v2_checks(table: dict[str, dict], names) -> dict:
 
 
 V2_CHECKS = ("monotone", "holes", "mirror", "position", "agree", "parse", "mass")
+V2_BACKUP_MIN_MASS = 0.20  # an explicitly exploratory backup only: every gate but mass, with mass in [0.20, 0.25)
 
 
 def neutral_name() -> str:
     return warm_name("N", NEUTRAL_Q)
+
+
+def failed_gates(checks: dict) -> list[str]:
+    return [k for k in V2_CHECKS if not checks[k]["pass"]]
+
+
+def select_construction(checks: dict[str, dict]) -> dict:
+    """variant -> v2_checks over one start set. The step 5 rule (advisor 2026-12-13): the gates stay separate, with
+    no combined score. Among the variants that pass every gate, take the smallest pos_weight, then the smallest gamma:
+    the least artificial constraint that manufactures the starts.
+
+    backups       every gate passes except mass, and the lowest mass is still >= V2_BACKUP_MIN_MASS. Labelled
+                  exploratory; `backup` names one only when no variant passes.
+    near_passing  exactly one gate fails: the candidates whose trajectories to inspect.
+    """
+    def order(v):
+        gamma, pos_weight = parse_variant(v)
+        return pos_weight, gamma
+
+    failed = {v: failed_gates(c) for v, c in checks.items()}
+    passing = sorted((v for v, f in failed.items() if not f), key=order)
+    backups = sorted((v for v, f in failed.items()
+                      if f == ["mass"] and min(checks[v]["mass"]["mass"].values()) >= V2_BACKUP_MIN_MASS), key=order)
+    return {
+        "rule": "pass every gate; then the smallest pos_weight; then the smallest gamma",
+        "failed": failed,
+        "passing": passing,
+        "chosen": passing[0] if passing else None,
+        "backups": backups,
+        "backup": backups[0] if backups and not passing else None,
+        "near_passing": sorted((v for v, f in failed.items() if len(f) == 1), key=order),
+    }
+
+
+# --------------------------------------------------------------------------------------
+# Training-time probe (advisor 2026-12-13): q_hat, mass and teacher-forced position on a frozen, held-out probe set,
+# in eval mode, every PROBE_EVERY steps and at step 0. Two endpoints can look alike and be different learned states
+# (a smooth approach against "commit to 0.98, then pulled back by the penalty").
+# --------------------------------------------------------------------------------------
+PROBE_FILE = os.path.join(EXP0_DATA, "conflict_eval.jsonl")  # disjoint from the training pool (data.py checks this)
+PROBE_PER_ORDER = 64
+PROBE_EVERY = 16
+PROBE_BATCH = 16
+
+
+def probe_rows(rows: list[dict], per_order: int = PROBE_PER_ORDER) -> list[dict]:
+    """The probe set: the first `per_order` conflict_eval rows of each cue order, in file order."""
+    out = []
+    for order in ORDERS:
+        picked = [r for r in rows if r["order"] == order][:per_order]
+        if len(picked) < per_order:
+            raise ValueError(f"the probe needs {per_order} {order} rows, the file has {len(picked)}")
+        out += picked
+    return out

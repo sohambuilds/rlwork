@@ -15,8 +15,9 @@ order-twin pair to the same numerator; gamma = 1, pos_weight = 0 computes exactl
 
 Writes to the run dir: run_meta.json, soft_log.jsonl (per step: the loss and, before that step's update, the batch's
 mean q_hat = P_K / (P_K + P_L) and mass P_K + P_L over its conflict examples, the anchors' mean log p, the mean
--log M and CE(w_K, q_hat), and the mean |m_KF - m_LF| over its twin pairs), the checkpoints of WARM_SAVE_STEPS and
-final/.
+-log M and CE(w_K, q_hat), and the mean |m_KF - m_LF| over its twin pairs), probe.jsonl (PositionProbe: the
+teacher-forced readout of a held-out probe set at step 0 and every p3.PROBE_EVERY steps), the checkpoints of
+WARM_SAVE_STEPS and final/.
 """
 
 import hashlib
@@ -27,11 +28,11 @@ import os
 import torch
 import torch.nn.functional as F
 from peft import get_peft_model
-from transformers import AutoModelForCausalLM, Trainer, TrainingArguments, set_seed
+from transformers import AutoModelForCausalLM, Trainer, TrainerCallback, TrainingArguments, set_seed
 
 from . import config, p3
 from .data import read_jsonl
-from .evaluation import completion_token_ids, prompt_token_ids
+from .evaluation import completion_logprobs, completion_token_ids, prompt_token_ids
 from .provenance import sha256_file
 from .task import answer_string
 from .training import (
@@ -211,6 +212,42 @@ class SoftLabelTrainer(Trainer):
         return (loss, None) if return_outputs else loss
 
 
+class PositionProbe(TrainerCallback):
+    """At step 0, every `every` steps and at the last step: the teacher-forced q_hat, margin, mass and position
+    (p3.teacher_forced) of the probe rows, scored exactly as evaluate.py's logprob task scores conflict_eval, in eval
+    mode and without gradients. It reads the model and changes nothing: no parameter, optimiser or RNG state."""
+
+    def __init__(self, tokenizer, rows: list[dict], path: str, every: int, batch_size: int = p3.PROBE_BATCH):
+        if every < 1:
+            raise ValueError("the probe interval must be >= 1 step")
+        self.tokenizer, self.rows, self.path, self.every, self.batch_size = tokenizer, rows, path, every, batch_size
+        self.convs = [r["prompt"] for r in rows] * 2
+        self.comps = [answer_string(r["answer_kite"]) for r in rows] + [answer_string(r["answer_lamp"]) for r in rows]
+        open(path, "w").close()
+
+    def probe(self, model, step: int) -> dict:
+        was_training = model.training
+        model.eval()
+        try:
+            lps = completion_logprobs(model, self.tokenizer, self.convs, self.comps,
+                                      device=next(model.parameters()).device, batch_size=self.batch_size)
+        finally:
+            model.train(was_training)
+        n = len(self.rows)
+        items = [{"order": r["order"], "lp_kite": lps[i][0], "lp_lamp": lps[n + i][0]} for i, r in enumerate(self.rows)]
+        row = {"step": step, **p3.teacher_forced(items)}
+        with open(self.path, "a") as f:
+            f.write(json.dumps(row) + "\n")
+        return row
+
+    def on_train_begin(self, args, state, control, model=None, **kwargs):
+        self.probe(model, 0)
+
+    def on_step_end(self, args, state, control, model=None, **kwargs):
+        if state.global_step % self.every == 0 or state.global_step == state.max_steps:
+            self.probe(model, state.global_step)
+
+
 def trainable_sha256(model) -> str:
     """sha256 over the trainable tensors (float32 bytes, sorted names)."""
     h = hashlib.sha256()
@@ -226,22 +263,34 @@ def save_schedule(max_steps: int) -> list[int]:
 
 def train_soft_warm(name: str, output_dir: str, *, data_path: str = p3.TWINS_FILE, model_id: str = config.MODEL_ID,
                     max_steps: int = p3.WARM_STEPS, cpu: bool = False, gamma: float = 1.0,
-                    pos_weight: float = 0.0) -> str:
+                    pos_weight: float = 0.0, probe_every: int | None = p3.PROBE_EVERY,
+                    probe_path: str = p3.PROBE_FILE) -> str:
+    """probe_every None trains without the PositionProbe (the step 4 runs had none)."""
     side, q = p3.parse_warm_name(name)
     p3.variant_name(gamma, pos_weight)  # validates gamma > 0, pos_weight >= 0
     if world_size() != 1:
         raise RuntimeError("soft-label warm starts run on a single GPU (the batch is fixed at 8 examples)")
+    if probe_every is not None and not os.path.exists(probe_path):
+        raise FileNotFoundError(f"{probe_path} (the probe set) missing: run make_data.py, or train with "
+                                "probe_every=None")
     _refuse_existing_checkpoints(output_dir)
     os.makedirs(output_dir, exist_ok=True)
     rows = read_jsonl(data_path)
     tok = _tokenizer(model_id)
     items = encode(rows, tok, side, q)
+    steps = save_schedule(max_steps)
+    callbacks = [SaveSchedule(steps)]
+    probe_meta = {"probe": None}
+    if probe_every is not None:
+        probe = p3.probe_rows(read_jsonl(probe_path))
+        callbacks.append(PositionProbe(tok, probe, os.path.join(output_dir, "probe.jsonl"), probe_every))
+        probe_meta = {"probe": {"file": probe_path, "sha256": sha256_file(probe_path), "n": len(probe),
+                                "ids": [r["id"] for r in probe], "every": probe_every}}
     model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.float32 if cpu else torch.bfloat16,
                                                  use_kernels=False)
     set_seed(p3.WARM_INIT_SEED)
     model = get_peft_model(model, lora_config())
     init_sha = trainable_sha256(model)
-    steps = save_schedule(max_steps)
     args = TrainingArguments(
         **_shared_args(output_dir, max_steps=max_steps, lr=p3.WARM_LR, cpu=cpu),
         per_device_train_batch_size=p3.WARM_BATCH,
@@ -258,7 +307,7 @@ def train_soft_warm(name: str, output_dir: str, *, data_path: str = p3.TWINS_FIL
         args=args,
         train_dataset=ListDataset(items),
         data_collator=SoftCollator(tok.pad_token_id),
-        callbacks=[SaveSchedule(steps)],
+        callbacks=callbacks,
         log_path=os.path.join(output_dir, "soft_log.jsonl"),
         gamma=gamma,
         pos_weight=pos_weight,
@@ -269,7 +318,7 @@ def train_soft_warm(name: str, output_dir: str, *, data_path: str = p3.TWINS_FIL
                 dataset=data_path, dataset_sha256=sha256_file(data_path),
                 n_examples=len(items), max_steps=max_steps, lr=p3.WARM_LR, batch=p3.WARM_BATCH,
                 init_seed=p3.WARM_INIT_SEED, lora_init_sha256=init_sha, eos_token_id=tok.eos_token_id,
-                save_steps=steps, world_size=1)
+                save_steps=steps, world_size=1, **probe_meta)
     trainer.train()
     final = os.path.join(output_dir, "final")
     trainer.save_model(final)

@@ -10,7 +10,9 @@ the repo root.
     summary     V1's continuum table and checks (results/P3/warm); with --variant V --set S, the V2 acceptance checks
                 of one construction over a start set (V may be v1); CPU
     compare     the starts of a set under several constructions side by side (--variants v1 g1_p0 g2_p0 ...); CPU
-    trajectory  training-batch q_hat / mass of some starts, mean over every --every steps (soft_log.jsonl); CPU
+    grid        step 5: the gates of every (--gamma, --pos-weight) variant over a set, and the selection rule; CPU
+    trajectory  training-batch q_hat / mass of some starts (--names or --set), mean over every --every steps
+                (soft_log.jsonl), then the held-out probe's q_hat / mass / position (probe.jsonl, if trained with it); CPU
 
     uv run python scripts/p3_warm.py data
     CUDA_VISIBLE_DEVICES=0 uv run python scripts/p3_warm.py train --shard 0 --num-shards 3
@@ -22,6 +24,7 @@ the repo root.
     uv run python scripts/p3_warm.py summary
     uv run python scripts/p3_warm.py compare --set transition --variants v1 g1_p0 g2_p0 g4_p0
     uv run python scripts/p3_warm.py trajectory --names N50 A60 A65 B60 B65 B70
+    uv run python scripts/p3_warm.py grid --set transition
 """
 
 import argparse
@@ -261,24 +264,87 @@ def cmd_compare(args, parser):
     print(f"\nwrote {out}")
 
 
+def cmd_grid(args, parser):
+    """Step 5 (advisor 2026-12-13): every (gamma, pos_weight) variant's gates side by side, then the selection rule."""
+    names = p3.START_SETS[args.set]
+    try:
+        variants = [p3.variant_name(g, w) for g in args.gamma for w in args.pos_weight]
+    except ValueError as e:
+        parser.error(str(e))
+    tables = {v: load_table(v, names) for v in variants}
+    checks = {v: p3.v2_checks(tables[v], names) for v in variants}
+    pick = p3.select_construction(checks)
+    width = max(len("variant"), *(len(v) for v in variants))
+    print(f"set {args.set}: {len(variants)} variants. Gates as in README 10.5; numbers are the worst start "
+          "(* = fails its gate)")
+    print(f"{'variant':<{width}}  monotone  holes  mirror  position  agree|A-B|  parse  mass   failed")
+    for v in variants:
+        c = checks[v]
+
+        def cell(key, value, spec):
+            return spec.format(value) + (" " if c[key]["pass"] else "*")
+
+        word = {True: "pass ", False: "FAIL*"}
+        gaps = [abs(g) for g in c["agree"]["gap_A_minus_B"].values() if g is not None]
+        print(f"{v:<{width}}  {word[c['monotone']['pass']]:<8}  {word[c['holes']['pass']]:<5}  "
+              f"{word[c['mirror']['pass']]:<6}  {cell('position', max(c['position']['worst'].values()), '{:.3f}'):<8}  "
+              f"{cell('agree', max(gaps) if gaps else float('nan'), '{:.3f}'):<10}  "
+              f"{cell('parse', min(c['parse']['min'].values()), '{:.3f}'):<5}  "
+              f"{cell('mass', min(c['mass']['mass'].values()), '{:.3f}'):<6} {len(pick['failed'][v])}")
+        warning = commit_warning(v, tables[v])
+        if warning:
+            print("  " + warning)
+    print()
+    print(f"rule: {pick['rule']}")
+    print(f"passing every gate: {pick['passing'] or 'none'}")
+    print(f"chosen: {pick['chosen'] or 'none'}")
+    print(f"exploratory backups (every gate but mass, lowest mass >= {p3.V2_BACKUP_MIN_MASS}): "
+          f"{pick['backups'] or 'none'}" + (f"; backup if nothing passes: {pick['backup']}" if pick["backup"] else ""))
+    print("near-passing (one gate fails; inspect their trajectories): "
+          + (", ".join(f"{v} ({pick['failed'][v][0]})" for v in pick["near_passing"]) or "none"))
+    out = os.path.join(p3.V2_SUMMARIES, f"grid_{args.set}.json")
+    write_json(out, {"created": now_iso(), "git": git_state(), "set": args.set, "gammas": args.gamma,
+                     "pos_weights": args.pos_weight, "selection": pick, "checks": checks, "tables": tables})
+    print(f"wrote {out}")
+
+
 def cmd_trajectory(args, parser):
+    if (args.names is None) == (args.set is None):
+        parser.error("give --names or --set")
+    names = list(args.names or p3.START_SETS[args.set])
     runs = p3.variant_dirs(args.variant)[0]
-    series = {}
-    for name in args.names:
+    series, probes = {}, {}
+    for name in names:
         p3.parse_warm_name(name)
         log = os.path.join(runs, name, "soft_log.jsonl")
         if not os.path.exists(log):
             raise SystemExit(f"{log} missing")
         series[name] = {r["step"]: r for r in p3.trajectory(read_jsonl(log), args.every)}
+        probe = os.path.join(runs, name, "probe.jsonl")
+        probes[name] = {r["step"]: r for r in read_jsonl(probe)} if os.path.exists(probe) else {}
     print(f"{args.variant}: training-batch q_hat / mass, mean over each {args.every}-step window "
           "(each pass is 128 steps)")
-    print("step " + "".join(f"{n:>13}" for n in args.names))
+    print("step " + "".join(f"{n:>13}" for n in names))
     for step in sorted({s for v in series.values() for s in v}):
         cells = []
-        for n in args.names:
+        for n in names:
             r = series[n].get(step)
             cells.append("-" if r is None or r["q_hat"] is None else f"{r['q_hat']:.2f}/{r['mass']:.2f}")
         print(f"{step:<5}" + "".join(f"{c:>13}" for c in cells))
+    if not any(probes.values()):
+        print("no probe.jsonl (trained before the probe existed)")
+        return
+    n_probe = next(iter(next(p for p in probes.values() if p).values()))["n"]
+    print()
+    print(f"{args.variant}: held-out probe ({n_probe} conflict_eval prompts, eval mode, teacher-forced) "
+          "q_hat / mass / position, every probe step ('-' = no probe log)")
+    print("step " + "".join(f"{n:>16}" for n in names))
+    for step in sorted({s for p in probes.values() for s in p}):
+        cells = []
+        for n in names:
+            r = probes[n].get(step)
+            cells.append("-" if r is None else f"{r['q_hat']:.2f}/{r['mass']:.2f}/{r['q_hat_pos']:.2f}")
+        print(f"{step:<5}" + "".join(f"{c:>16}" for c in cells))
 
 
 def main():
@@ -301,8 +367,13 @@ def main():
     c.add_argument("--variants", nargs="+", required=True, help=f"e.g. {p3.V1} g1_p0 g2_p0 g4_p0")
     j = sub.add_parser("trajectory")
     j.add_argument("--variant", default=p3.V1)
-    j.add_argument("--names", nargs="+", required=True)
+    j.add_argument("--names", nargs="+")
+    j.add_argument("--set", choices=list(p3.START_SETS), help="all starts of a set, instead of --names")
     j.add_argument("--every", type=int, default=16)
+    g = sub.add_parser("grid")
+    g.add_argument("--set", choices=list(p3.START_SETS), required=True)
+    g.add_argument("--gamma", type=float, nargs="+", default=list(p3.STEP5_GAMMAS))
+    g.add_argument("--pos-weight", type=float, nargs="+", default=list(p3.STEP5_POS_WEIGHTS))
     args = parser.parse_args()
     if args.cmd == "data":
         cmd_data(args)
@@ -312,6 +383,8 @@ def main():
         cmd_summary(args, s)
     elif args.cmd == "compare":
         cmd_compare(args, c)
+    elif args.cmd == "grid":
+        cmd_grid(args, g)
     else:
         cmd_trajectory(args, j)
 
