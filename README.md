@@ -742,7 +742,7 @@ Manifest sha256: `396d1191a52631c8eb110220f4945e942ba4297a1399df35c8c0a84feb3a78
 | 1 | response curves on Experiment 0 ([docs/P1_spec.md](docs/P1_spec.md)) | no | done and frozen (10.4) |
 | 2 | mechanism matrix (below; primary outcome in 10.4), into `runs/P2_mechanism` and `results/P2_mechanism` | yes | arms not built yet; the next build (advisor 2026-12-13: continue in parallel, do not pause) |
 | 3 | soft-label intermediate starts (10.2); the m0 → m_T mapping measured directly, held-out q levels designated before training (10.4); GRPO and SFT | yes | **construction search closed (advisor, 2026-12-13).** V1 failed the continuum checks (10.2); V2 (10.5): γ removes the jump but costs mass, and the γ × λ grid has no passing or near-passing variant. V1 and V2 are frozen artifacts (`freeze.py p3warm`); no RL from any of them |
-| 3b | P3_basin and P3_tradeoff (10.6): is V1's jump a sharp transition, a basin / path dependence, or a steep ordinary response; and does the mass-vs-calibration trade-off cause it | yes | Part A done (2026-12-14): side A jumps between q 0.62 and 0.63, side B is graded; commitment rule frozen; Part D done (2026-12-14): higher w lowers mass and commitment on both sides, lower w commits A but sends B60–B65 positional; Part B built (B1 next); C after B |
+| 3b | P3_basin and P3_tradeoff (10.6): is V1's jump a sharp transition, a basin / path dependence, or a steep ordinary response; and does the mass-vs-calibration trade-off cause it | yes | Part A done (2026-12-14): side A jumps between q 0.62 and 0.63, side B is graded; commitment rule frozen; Part D done (2026-12-14): higher w lowers mass and commitment on both sides, lower w commits A but sends B60–B65 positional; B1 running (2026-12-14); Part C built, its sources and q to be fixed after B1 |
 | 4 | generality: second task, Qwen3.5-4B, a non-Qwen model, another RL algorithm, reversal | yes | single-token task: tokenizer audit and generator to be built in parallel (10.6, Part E) |
 
 **Phase 2: the mechanism matrix.** Every arm runs from the Experiment 0 starts, with their data, LoRA init, LR and
@@ -1618,6 +1618,37 @@ starts: no V2 gate applies.
     the 1× and 2× states are exactly the 256 and 512 checkpoints of the 4× run.
   * **Displacement** is measured from the source checkpoint.
   * **Optional:** up and down curricula over q.
+  * **As built (2026-12-14).**
+    * **Sources.** A source is a finished V1-objective run: a sweep start (A62) or a Part B seed run (A63_i05). The
+      design is `basin.HYST_DESIGN`, per side `{q, mixed, committed}`. It stays `None`, and only smoke tests run,
+      until the sources and q are fixed with the advisor after B1. "Clean" here means position ≤ 0.10 and mass
+      ≥ 0.25 at the endpoint.
+    * **Candidates from Part A**, to be revisited with B1:
+      * side A: mixed A62 (margin +0.63, mass 0.252, position 0.015) or A59 (+0.66, 0.341, 0.030); committed A65
+        (+3.85, 0.446, 0.014);
+      * side B: mixed B61 (+1.16, 0.342, 0.012), since B62 is positional (0.209); committed B66 (+2.92, 0.401,
+        0.014);
+      * or, sharper: a mixed and a committed B1 seed run at the boundary level itself.
+    * **Training** (`train --experiment hysteresis`, run `<source>_to<q>`, e.g. `A62_to63`, in
+      `runs/P3_basin/hysteresis`):
+      * the source's final adapter is loaded trainable, and its rank, alpha and base model are checked;
+      * V1's objective at q, the twin file's order, V1's LR and optimiser, 1024 steps;
+      * the optimiser state starts fresh for both sources, because no run saved one;
+      * checkpoints at 256, 512 and 1024, and checkpoint-1024 is `final/` again;
+      * the teacher-forced probe every 8 steps; the sampled probe only at step 0 and the end.
+    * **Evaluation:** `evaluate.py --run-dir runs/P3_basin/hysteresis/<run>`, written to
+      `results/P3_basin/hysteresis/<run>/step_<N>.json`.
+      * step_0 is the source adapter itself; 256, 512 and 1024 are 1×, 2× and 4×.
+      * Each readout records its effective-weight distance from the source.
+    * **`report-hysteresis`.** Per side and source, at each readout: oriented margin, q̂, mass, position, agree,
+      committed (frozen and strong rule), and distance moved. Also:
+      * the probe's trajectory class over the continuation;
+      * the committed-minus-mixed gap at each readout: margin, mass, same commitment status, and the effective-weight
+        distance between the two adapters;
+      * plots `hysteresis_<side>.png`.
+    * **Tests.** A tiny-model test checks that a continued run's step 0 probe equals its source's last probe, that
+      checkpoint-1024 is `final/`, and that an adapter of another rank is refused. The up / down curricula are not
+      built.
 
 **Parts E–G, in parallel.**
 * **E:** the single-token task (tokenizer audit, then the generator).
@@ -1774,6 +1805,20 @@ position ≤ 0.10). N50 (q = 0.50) ends at margin −0.02, q̂ 0.496, mass 0.344
 
   The B64 exception is informative rather than inconvenient. It suggests the transition region may be stochastic or
   path-dependent rather than a clean deterministic step. Part B tests that.
+
+  `report-sweep` re-run under the frozen rule (2026-12-14), with the probe trajectories:
+  * **Below the transition, almost every directional run commits early and escapes.**
+    * A59–A62 and B58–B62 meet the rule first at steps 32–80, then leave it (2–6 crossings).
+    * A58 and N50 never meet it.
+  * **Above the transition, every run ends committed, but most settle late.**
+    * A63–A72 cross the boundary 5–11 times. Most are stably committed only from step 224–256 (A69 from 136).
+    * On side A, the late flicker is almost all teacher-forced position crossing 0.10 while the margin stays ≥ 2.
+  * **Side B's band 0.63–0.67 is the noisiest region: 7–13 crossings.**
+    * B65 and B67 are committed at the endpoint but not at the last probe.
+    * B64 is committed at neither.
+    * From B68 up, runs settle early (stably committed from step 32–80, except B69 and B72).
+  * **What this means for Part B.** The crossing count mixes two things: real escapes (the margin falls below 2) and
+    position flicker around 0.10. The endpoint outcome is the primary measure.
 * **Part B.** The levels are 0.62–0.66 on both sides. LoRA-init seeds run first, then data-order seeds after an
   inspection. The sampled probe runs only at the ends. Boundary crossings and trajectory classes are recorded,
   because temporary commitment is common in Part A (finding 5). See "Parts B and C".
@@ -1877,6 +1922,20 @@ uv run python scripts/p3_basin.py report-seeds --experiment init
 
 Part B2 comes after B1 has been inspected. Use the same commands with `seeds-order`, `runs/P3_basin/seeds_order`
 and `--experiment order`.
+
+Part C. A smoke test can run before the design is fixed, on any free GPU: 16 steps from A62 at q = 0.63, into a
+separate directory.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 uv run python scripts/p3_basin.py train-one --experiment hysteresis --name A62_to63 --max-steps 16 --out runs/P3_basin/smoke/A62_to63
+```
+
+Once `HYST_DESIGN` is fixed, training is `train --experiment hysteresis --shard k --num-shards 2`. The evaluation
+commands, which name the runs, are added here at that point. Then:
+
+```bash
+uv run python scripts/p3_basin.py report-hysteresis
+```
 
 ## Diagnostics
 

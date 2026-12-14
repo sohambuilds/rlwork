@@ -26,7 +26,9 @@ Models
                                          or runs/P3_tradeoff, written to the mirror dir under results/ (README 10.6)
     --run-dir runs/L3/grpo_A [...]    -> per run: step_0 (the start model + the fresh zero LoRA) + every
                                          checkpoint-N, with LoRA displacement from step_0, written to
-                                         results/<d>/runs/<run> (LR calibration runs: results/<d>/lrcal/<run>).
+                                         results/<d>/runs/<run> (LR calibration runs: results/<d>/lrcal/<run>;
+                                         P3 runs, e.g. runs/P3_basin/hysteresis/A62_to63: the mirror under
+                                         results/, step_0 = the source adapter the run continued).
                                          LR calibration runs are strategy-blind: conflict / logprob are refused.
 
 Existing outputs are reused only if they come from the same base and adapter (weights sha256) and cover every
@@ -249,7 +251,11 @@ def p3_runs_models(dirs):
 
 
 def run_out_dir(difficulty, run_dir, meta):
-    """results/<d>/runs/<run>, or results/<d>/lrcal/<run> for an LR calibration run."""
+    """results/<d>/runs/<run>, or results/<d>/lrcal/<run> for an LR calibration run; a run under runs/P3_basin or
+    runs/P3_tradeoff (Part C) goes to its mirror under results/."""
+    parts = os.path.normpath(run_dir).split(os.sep)
+    if len(parts) >= 3 and parts[0] == "runs" and parts[1] in P3_RUN_PHASES:
+        return os.path.join("results", *parts[1:])
     kind = "lrcal" if meta.get("purpose") == "lr_calibration" else "runs"
     return os.path.join("results", difficulty or "misc", kind, os.path.basename(os.path.normpath(run_dir)))
 

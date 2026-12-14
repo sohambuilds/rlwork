@@ -1,4 +1,4 @@
-"""P3_basin Parts A and B, P3_tradeoff Part D (README 10.6; src/rl_strategy/basin.py). Run from the repo root.
+"""P3_basin Parts A, B and C, P3_tradeoff Part D (README 10.6; src/rl_strategy/basin.py). Run from the repo root.
 
     train           every job of a shard, each in its own process on the visible GPU (logs to <runs dir>/<name>.log;
                     finished runs are skipped):
@@ -12,7 +12,12 @@
                                                 runs/P3_basin/seeds_init/<start>_i<k>
                       --experiment seeds-order  Part B2: the same with data-order seed k and V1's LoRA init, into
                                                 runs/P3_basin/seeds_order/<start>_o<k>
-    train-one       one run (what `train` launches); with --max-steps, a smoke test into --out
+                      --experiment hysteresis   Part C: the runs of basin.HYST_DESIGN (fixed after Part B), each
+                                                source's final adapter continued for 1024 steps at its side's common
+                                                q, into runs/P3_basin/hysteresis/<source>_to<q>; evaluate each with
+                                                evaluate.py --run-dir (step 0 = the source, checkpoints 256 512 1024)
+    train-one       one run (what `train` launches); with --max-steps, a smoke test into --out (Part C: any
+                    <source>_to<q>, before the design is fixed too)
     report-sweep    Part A: endpoint table per side, the largest margin step, tipping and boundary crossings under the
                     frozen commitment rule (and the strong one), V1 reproduction, plots in plots/P3_basin; writes
                     results/P3_basin/sweep_report.json; CPU
@@ -22,6 +27,10 @@
                     intervals (frozen and strong rule), trajectory classes and crossings, tipping steps, and mass /
                     position / agree conditional on the outcome; plots; writes
                     results/P3_basin/seeds_<kind>_report.json; --partial reports whatever is evaluated so far; CPU
+    report-hysteresis Part C: per side, both continuations at step 0 / 1x / 2x / 4x (margin, mass, position, agree,
+                    commitment, distance moved from the source), the probe's trajectory class, and the committed-minus-
+                    mixed gap with the distance between the two adapters; plots; writes
+                    results/P3_basin/hysteresis_report.json; CPU
 
     CUDA_VISIBLE_DEVICES=0 uv run python scripts/p3_basin.py train --experiment sweep --shard 0 --num-shards 3
     uv run python scripts/evaluate.py --difficulty L3 --p3-runs runs/P3_basin/sweep --tasks conflict agree logprob \
@@ -42,6 +51,8 @@ from rl_strategy.provenance import git_state, now_iso, read_json, sha256_file, w
 
 SWEEP_RUNS = os.path.join(basin.BASIN_RUNS, "sweep")
 SWEEP_RESULTS = os.path.join(basin.BASIN_RESULTS, "sweep")
+HYST_RUNS = os.path.join(basin.BASIN_RUNS, "hysteresis")
+HYST_RESULTS = os.path.join(basin.BASIN_RESULTS, "hysteresis")
 
 
 def tradeoff_dirs(w: float) -> tuple[str, str]:
@@ -93,6 +104,16 @@ def seed_list(seeds, parser) -> list[int]:
 
 def jobs_of(args, parser) -> list[tuple[str, str, list[str]]]:
     """(tag, runs dir, train-one argv) of every job, before sharding."""
+    if args.experiment == "hysteresis":
+        if args.w or args.names or args.seeds:
+            parser.error("--w, --names and --seeds do not apply to hysteresis: its runs are basin.HYST_DESIGN")
+        try:
+            planned = basin.hyst_runs()
+        except ValueError as e:
+            parser.error(f"{e}. Only a smoke test runs before that: train-one --experiment hysteresis --name "
+                         "<source>_to<q> --max-steps 16 --out runs/P3_basin/smoke/<name>")
+        return [(f"hysteresis/{r['name']}", HYST_RUNS, ["--experiment", "hysteresis", "--name", r["name"]])
+                for r in planned]
     kind = seed_kind(args.experiment)
     if args.seeds and kind is None:
         parser.error("--seeds belongs to --experiment seeds-init / seeds-order")
@@ -154,45 +175,84 @@ def cmd_train(args, parser):
     print(f"shard {args.shard}/{args.num_shards} done: {[t for t, _, _ in jobs]}")
 
 
+def source_dir(source: str) -> str:
+    """The run dir of a Part C source: runs/P3_basin/sweep/A62, or runs/P3_basin/seeds_<kind>/A63_i05."""
+    basin.source_start(source)
+    if "_" in source:
+        return os.path.join(seeds_dirs(basin.parse_seed_run(source)[1])[0], source)
+    return os.path.join(SWEEP_RUNS, source)
+
+
+def hysteresis_job(args, parser, smoke: bool) -> tuple[str, float, dict]:
+    """(side, q, train_soft arguments) of a Part C run. Only runs of basin.HYST_DESIGN train into the experiment's
+    dir; any valid name can be a smoke test."""
+    try:
+        source, side, q = basin.parse_hyst_run(args.name)
+    except ValueError as e:
+        parser.error(str(e))
+    if not smoke:
+        try:
+            planned = [r["name"] for r in basin.hyst_runs()]
+        except ValueError as e:
+            parser.error(f"{e}. Only a smoke test (--max-steps with --out) runs before that.")
+        if args.name not in planned:
+            parser.error(f"{args.name} is not one of Part C's runs: {planned}")
+    src = source_dir(source)
+    if not finished(os.path.dirname(src), source):
+        parser.error(f"the source {src} has no final adapter")
+    meta = read_json(os.path.join(src, "run_meta.json"))
+    objective = {k: meta.get(k) for k in ("gamma", "pos_weight", "mass_cal_w")}
+    if objective != {"gamma": 1.0, "pos_weight": 0.0, "mass_cal_w": None}:
+        parser.error(f"the source {src} was not trained with V1's objective: {objective}")
+    return side, q, {"init_adapter": os.path.join(src, "final"), "probe_sample_every": None}
+
+
 def cmd_train_one(args, parser):
     kind = seed_kind(args.experiment)
-    seed = {}
-    sample_every = basin.PROBE_SAMPLE_EVERY
-    if kind is not None:
+    if args.w is not None and args.experiment != "tradeoff":
+        parser.error("--w belongs to --experiment tradeoff")
+    smoke = args.max_steps is not None
+    kwargs = {"mass_cal_w": None, "probe_sample_every": basin.PROBE_SAMPLE_EVERY}
+    if args.experiment == "hysteresis":
+        side, q, extra = hysteresis_job(args, parser, smoke)
+        runs = HYST_RUNS
+        kwargs.update(extra)
+    elif kind is not None:
         try:
             start, name_kind, k = basin.parse_seed_run(args.name)
         except ValueError as e:
             parser.error(str(e))
         if name_kind != kind:
             parser.error(f"{args.name} is a seeds-{name_kind} run, not seeds-{kind}")
-        if args.w is not None:
-            parser.error("--w belongs to --experiment tradeoff")
         seed_starts([start], parser)
-        runs, w, seed = seeds_dirs(kind)[0], None, basin.seed_kwargs(kind, k)
-        sample_every = basin.PROBE_SAMPLE_EVERY_SEEDS
+        side, q = basin.parse_start(start)
+        runs = seeds_dirs(kind)[0]
+        kwargs.update(basin.seed_kwargs(kind, k), probe_sample_every=basin.PROBE_SAMPLE_EVERY_SEEDS)
+    elif args.experiment == "sweep":
+        side, q = basin.parse_start(args.name)
+        runs = SWEEP_RUNS
     else:
-        start = args.name
-        if args.experiment == "sweep":
-            if args.w is not None:
-                parser.error("--w belongs to --experiment tradeoff")
-            runs, w = SWEEP_RUNS, None
-        else:
-            if args.w is None or len(args.w) != 1 or args.w[0] == basin.V1_W:
-                parser.error("--experiment tradeoff trains one --w other than 0.5")
-            w = args.w[0]
-            runs = tradeoff_dirs(w)[0]
-    side, q = basin.parse_start(start)
+        if args.w is None or len(args.w) != 1 or args.w[0] == basin.V1_W:
+            parser.error("--experiment tradeoff trains one --w other than 0.5")
+        side, q = basin.parse_start(args.name)
+        runs = tradeoff_dirs(args.w[0])[0]
+        kwargs["mass_cal_w"] = args.w[0]
     out = os.path.join(runs, args.name)
-    if args.max_steps is not None:
+    if smoke:
         if args.out is None or os.path.normpath(args.out) == os.path.normpath(out):
             parser.error("--max-steps is a smoke test: give --out somewhere other than the experiment's run dir")
         out = args.out
     elif args.out is not None:
         parser.error("--out is for smoke tests (with --max-steps)")
+    if args.experiment == "hysteresis":
+        kwargs["max_steps"] = args.max_steps or basin.HYST_STEPS
+        kwargs["save_steps"] = sorted({s for s in basin.HYST_SAVE_STEPS if s < kwargs["max_steps"]}
+                                      | {kwargs["max_steps"]})
+    else:
+        kwargs["max_steps"] = args.max_steps or p3.WARM_STEPS
     from rl_strategy.soft_training import train_soft
 
-    print("saved", train_soft(side, q, out, name=args.name, mass_cal_w=w, probe="basin",
-                              probe_sample_every=sample_every, max_steps=args.max_steps or p3.WARM_STEPS, **seed))
+    print("saved", train_soft(side, q, out, name=args.name, probe="basin", **kwargs))
 
 
 # --------------------------------------------------------------------------------------
@@ -452,6 +512,117 @@ def cmd_report_seeds(args, parser):
             print(f"wrote {path}")
 
 
+HYST_READOUTS = (0, *basin.HYST_SAVE_STEPS)  # step 0 = the source itself
+
+
+def load_hyst(r: dict) -> dict | None:
+    """One Part C run of the design (r from basin.hyst_runs): readouts at step 0 (the source adapter) and every saved
+    checkpoint, the probe and its tipping. None until it is trained and every readout is evaluated. Refuses stale
+    evaluations and runs not trained as this design's run."""
+    name, side = r["name"], r["side"]
+    run = os.path.join(HYST_RUNS, name)
+    if not finished(HYST_RUNS, name):
+        return None
+    src_final = os.path.join(source_dir(r["source"]), "final")
+    meta = read_json(os.path.join(run, "run_meta.json"))
+    expect = {"gamma": 1.0, "pos_weight": 0.0, "mass_cal_w": None, "order_seed": None, "max_steps": basin.HYST_STEPS,
+              "side": side, "q": r["q"]}
+    wrong = {k: meta.get(k) for k, v in expect.items() if meta.get(k) != v}
+    if os.path.normpath(meta.get("start_adapter") or "") != os.path.normpath(src_final):
+        wrong["start_adapter"] = meta.get("start_adapter")
+    if wrong:
+        raise SystemExit(f"{run} was not trained as Part C's {name}: {wrong} (expected {expect}, from {src_final})")
+    results = os.path.join(HYST_RESULTS, name)
+    rows, paths = {}, {}
+    for step in HYST_READOUTS:
+        path = os.path.join(results, f"step_{step}.json")
+        if not os.path.exists(path):
+            return None
+        summary = read_json(path)
+        want = src_final if step == 0 else os.path.join(run, f"checkpoint-{step}")
+        if os.path.normpath(summary.get("adapter") or "") != os.path.normpath(want) \
+                or summary.get("adapter_sha256") != sha256_file(os.path.join(want, "adapter_model.safetensors")):
+            raise SystemExit(f"{path} is not an evaluation of the current {want}: re-run evaluate.py --run-dir {run}")
+        row = p3.readout(summary, read_jsonl(os.path.join(results, f"step_{step}.records.jsonl")))
+        row.update(step=step, oriented_margin=basin.orient(side, row["margin"]),
+                   oriented_q_hat=row["q_hat"] if side != "B" else 1.0 - row["q_hat"],
+                   committed=basin.committed(side, row),
+                   committed_strong=basin.committed(side, row, basin.STRONG_COMMIT_MIN_MASS),
+                   moved=(summary.get("displacement") or {}).get("effective_fro"))
+        rows[str(step)], paths[str(step)] = row, want
+    probe = read_jsonl(os.path.join(run, "probe.jsonl"))
+    return {**r, "rows": rows, "adapters": paths, "probe": probe,
+            "tipping": basin.tipping(side, probe) if probe else None}
+
+
+def cmd_report_hysteresis(args, parser):
+    from rl_strategy import adapters
+
+    try:
+        planned = basin.hyst_runs()
+    except ValueError as e:
+        parser.error(str(e))
+    runs = {r["name"]: load_hyst(r) for r in planned}
+    missing = [n for n, got in runs.items() if got is None]
+    if missing and not args.partial:
+        raise SystemExit(f"not trained or not fully evaluated: {missing}. Train them, then evaluate each with "
+                         f"evaluate.py --run-dir {HYST_RUNS}/<name>")
+    if len(missing) == len(runs):
+        raise SystemExit("nothing evaluated yet")
+    print(f"Part C (hysteresis): each source continues from its final adapter with V1's objective at its side's common "
+          f"q, {basin.HYST_STEPS} steps, the twin file's order, a fresh optimiser. Readouts: step 0 (the source) and "
+          f"{', '.join(map(str, basin.HYST_SAVE_STEPS))} (1x, 2x, 4x the original {p3.WARM_STEPS} steps)")
+    print(rule_text())
+    print("moved = effective-weight distance (Frobenius) of the adapter from its source")
+    if missing:
+        print(f"PARTIAL: {len(runs) - len(missing)} of {len(runs)} runs ({missing} missing)")
+    gaps = {}
+    for side in sorted({r["side"] for r in planned}):
+        mine = {r["role"]: runs[r["name"]] for r in planned if r["side"] == side}
+        q = next(r["q"] for r in planned if r["side"] == side)
+        print(f"\nside {side}, common q = {q:.2f}")
+        print("role       source        step  margin  q_hat  mass   pos_tf  agree  commit strong   moved")
+        for role in basin.HYST_ROLES:
+            got = mine[role]
+            source = next(r["source"] for r in planned if r["side"] == side and r["role"] == role)
+            if got is None:
+                print(f"{role:<10} {source:<12}  not trained / evaluated yet")
+                continue
+            for step, row in got["rows"].items():
+                print(f"{role:<10} {source:<12} {step:>5}  {row['oriented_margin']:+6.2f}  {row['oriented_q_hat']:.3f}"
+                      f"  {row['mass']:.3f}  {row['q_hat_pos']:.3f}  {f(row['agree_accuracy'])}  "
+                      f"{'yes' if row['committed'] else 'no':<6} {'yes' if row['committed_strong'] else 'no':<6} "
+                      f"{f(row['moved'], '{:7.3f}')}")
+            t = got["tipping"]
+            if t:
+                print(f"{'':<10} probe over the continuation: {traj_text(t)}, first / stable commit "
+                      f"{t['first_commit_step']} / {t['stable_commit_step']}; the source at the step 0 probe: "
+                      f"{'committed' if t['base_committed'] else 'not committed'}")
+        if any(mine[role] is None for role in basin.HYST_ROLES):
+            continue
+        print("committed source minus mixed source: step, oriented margin, mass, same status, adapter distance")
+        gaps[side] = []
+        for step in mine["mixed"]["rows"]:
+            a, b = mine["committed"]["rows"][step], mine["mixed"]["rows"][step]
+            dist = adapters.displacement(mine["committed"]["adapters"][step],
+                                         mine["mixed"]["adapters"][step])["effective_fro"]
+            g = {"step": int(step), "margin": a["oriented_margin"] - b["oriented_margin"],
+                 "mass": a["mass"] - b["mass"], "same_status": a["committed"] == b["committed"],
+                 "adapter_distance": dist}
+            gaps[side].append(g)
+            print(f"{'':<10} {step:>5}  {g['margin']:+6.2f}  {g['mass']:+.3f}  {'yes' if g['same_status'] else 'no':<4}"
+                  f"  {dist:.3f}")
+    report = {"created": now_iso(), "git": git_state(), "design": basin.HYST_DESIGN, "rule": rule_text(),
+              "steps": basin.HYST_STEPS, "readout_steps": list(HYST_READOUTS), "missing": missing,
+              "runs": {n: got for n, got in runs.items() if got is not None}, "gaps": gaps}
+    out = os.path.join(basin.BASIN_RESULTS, "hysteresis_report.json")
+    write_json(out, report)
+    print(f"wrote {out}")
+    if not args.no_plots:
+        for path in plot_hysteresis(report):
+            print(f"wrote {path}")
+
+
 # --------------------------------------------------------------------------------------
 # Plots
 # --------------------------------------------------------------------------------------
@@ -680,10 +851,50 @@ def plot_seeds(report: dict) -> list[str]:
     return paths
 
 
+HYST_ROLE_STYLE = {"mixed": ("#8a8a8a", "--"), "committed": (None, "-")}  # committed: the side's colour
+
+
+def plot_hysteresis(report: dict) -> list[str]:
+    """Per side: the probe's oriented margin, mass and position over the continuation for both sources, with the
+    endpoint readouts (step 0 = the source, 1x, 2x, 4x) as markers."""
+    plt = _plt()
+    os.makedirs(basin.PLOTS, exist_ok=True)
+    panels = [("oriented_margin", "oriented margin (nats)", basin.COMMIT_MIN_MARGIN),
+              ("mass", "mass", basin.COMMIT_MIN_MASS),
+              ("q_hat_pos", "position (teacher-forced)", basin.COMMIT_MAX_POSITION)]
+    paths = []
+    for side in sorted({r["side"] for r in report["runs"].values()}):
+        fig, axes = plt.subplots(1, len(panels), figsize=(4.6 * len(panels), 3.4), constrained_layout=True)
+        for run in (r for r in report["runs"].values() if r["side"] == side):
+            color, ls = HYST_ROLE_STYLE[run["role"]]
+            color = color or SIDE_COLOR[side]
+            probe = sorted(run["probe"], key=lambda p: p["step"])
+            for ax, (key, _, _) in zip(axes, panels):
+                ys = [basin.orient(side, p["margin"]) if key == "oriented_margin" else p[key] for p in probe]
+                ax.plot([p["step"] for p in probe], ys, lw=1.0, ls=ls, color=color,
+                        label=f"{run['role']} ({run['source']})" if key == "oriented_margin" else None)
+                ax.scatter([int(s) for s in run["rows"]], [row[key] for row in run["rows"].values()], s=22,
+                           color=color, edgecolor="black", linewidth=0.5, zorder=3)
+        for ax, (_, label, line) in zip(axes, panels):
+            ax.axhline(line, color="#999999", lw=0.8, ls=":")
+            for s in basin.HYST_SAVE_STEPS:
+                ax.axvline(s, color="#dddddd", lw=0.6)
+            ax.set_xlabel("optimizer step of the continuation")
+            ax.set_title(label, fontsize=10)
+            ax.grid(alpha=0.25)
+        q = next(r["q"] for r in report["runs"].values() if r["side"] == side)
+        axes[0].legend(fontsize=7, frameon=False, title=f"side {side}, q = {q:.2f}", title_fontsize=8)
+        path = os.path.join(basin.PLOTS, f"hysteresis_{side}.png")
+        fig.savefig(path, dpi=150)
+        plt.close(fig)
+        paths.append(path)
+    return paths
+
+
 def main():
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="cmd", required=True)
-    experiments = ["sweep", "tradeoff", "seeds-init", "seeds-order"]
+    experiments = ["sweep", "tradeoff", "seeds-init", "seeds-order", "hysteresis"]
     t = sub.add_parser("train")
     t.add_argument("--experiment", choices=experiments, required=True)
     t.add_argument("--w", type=float, nargs="+", help="tradeoff: calibration weights (not 0.5)")
@@ -693,7 +904,8 @@ def main():
     t.add_argument("--num-shards", type=int, default=1)
     o = sub.add_parser("train-one")
     o.add_argument("--experiment", choices=experiments, required=True)
-    o.add_argument("--name", required=True, help="a start (sweep, tradeoff) or a Part B run, e.g. A62_i01")
+    o.add_argument("--name", required=True,
+                   help="a start (sweep, tradeoff), a Part B run (A62_i01) or a Part C run (A62_to63)")
     o.add_argument("--w", type=float, nargs="+")
     o.add_argument("--max-steps", type=int, help="smoke tests only, with --out")
     o.add_argument("--out")
@@ -709,6 +921,9 @@ def main():
     b.add_argument("--seeds", type=int, nargs="+")
     b.add_argument("--partial", action="store_true", help="report the runs evaluated so far")
     b.add_argument("--no-plots", action="store_true")
+    h = sub.add_parser("report-hysteresis")
+    h.add_argument("--partial", action="store_true", help="report the runs evaluated so far")
+    h.add_argument("--no-plots", action="store_true")
     args = parser.parse_args()
     if args.cmd == "train":
         cmd_train(args, t)
@@ -718,8 +933,10 @@ def main():
         cmd_report_sweep(args, r)
     elif args.cmd == "report-tradeoff":
         cmd_report_tradeoff(args, d)
-    else:
+    elif args.cmd == "report-seeds":
         cmd_report_seeds(args, b)
+    else:
+        cmd_report_hysteresis(args, h)
 
 
 if __name__ == "__main__":

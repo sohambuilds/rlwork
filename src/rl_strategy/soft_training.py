@@ -396,20 +396,42 @@ def _basin_probe(tok, output_dir: str, sample_every: int | None):
     return callback, meta
 
 
+def load_trainable_adapter(model, path: str, model_id: str):
+    """`model` with the LoRA adapter at `path` loaded trainable (Part C continues a finished run). The adapter must
+    have been trained on model_id with this project's LoRA configuration."""
+    from peft import PeftModel
+
+    with open(os.path.join(path, "adapter_config.json"), encoding="utf-8") as f:
+        cfg = json.load(f)
+    want = lora_config()
+    # target_modules is "all-linear" here, which PEFT saves resolved to module names, so it is not compared
+    expect = {"base_model_name_or_path": model_id, "r": want.r, "lora_alpha": want.lora_alpha,
+              "lora_dropout": want.lora_dropout, "bias": want.bias, "use_rslora": want.use_rslora}
+    wrong = {k: (cfg.get(k), v) for k, v in expect.items() if cfg.get(k) != v}
+    if wrong:
+        raise ValueError(f"{path} is not a LoRA of this setup: {wrong} (have, expected)")
+    return PeftModel.from_pretrained(model, path, is_trainable=True)
+
+
 def train_soft(side: str, q: float, output_dir: str, *, name: str, data_path: str = p3.TWINS_FILE,
                model_id: str = config.MODEL_ID, max_steps: int = p3.WARM_STEPS, cpu: bool = False,
                gamma: float = 1.0, pos_weight: float = 0.0, mass_cal_w: float | None = None,
                init_seed: int = p3.WARM_INIT_SEED, order_seed: int | None = None, probe: str | None = "position",
                probe_every: int | None = p3.PROBE_EVERY, probe_path: str = p3.PROBE_FILE,
-               probe_sample_every: int | None = basin.PROBE_SAMPLE_EVERY) -> str:
+               probe_sample_every: int | None = basin.PROBE_SAMPLE_EVERY, init_adapter: str | None = None,
+               save_steps: list[int] | None = None) -> str:
     """One soft-label run at (side, q). V1 / V2 / P3_basin / P3_tradeoff differ only in these arguments:
 
     gamma, pos_weight   V2's objective (README 10.5); mass_cal_w = w: P3_tradeoff's (basin.py). Defaults: V1.
     init_seed           transformers.set_seed before the LoRA is created (default V1's WARM_INIT_SEED)
+    init_adapter        instead of a new LoRA, continue this finished run's adapter (Part C), with a fresh optimiser
     order_seed          None: the twin file's order (V1); else its order-twin pairs shuffled (basin.permuted_pairs)
     probe               "position" (PositionProbe every probe_every steps on probe_path), "basin" (BasinProbe) or None
     probe_sample_every  the BasinProbe's sampled readout interval (None: step 0 and the last step only, Part B)
+    save_steps          the checkpoint steps (default p3.WARM_SAVE_STEPS before max_steps)
     """
+    if init_adapter is not None and init_seed != p3.WARM_INIT_SEED:
+        raise ValueError("init_seed makes a new LoRA; init_adapter continues an existing one")
     p3.variant_name(gamma, pos_weight)  # validates gamma > 0, pos_weight >= 0
     if mass_cal_w is not None:
         basin.w_name(mass_cal_w)  # validates 0 < w < 1
@@ -429,7 +451,9 @@ def train_soft(side: str, q: float, output_dir: str, *, name: str, data_path: st
         rows = basin.permuted_pairs(rows, order_seed)
     tok = _tokenizer(model_id)
     items = encode(rows, tok, side, q)
-    steps = save_schedule(max_steps)
+    steps = save_schedule(max_steps) if save_steps is None else sorted(set(save_steps))
+    if any(not 1 <= s <= max_steps for s in steps):
+        raise ValueError(f"save_steps {steps} must lie in 1 .. {max_steps}")
     callbacks = [SaveSchedule(steps)]
     probe_meta = {"probe": None}
     if probe == "position":
@@ -444,7 +468,10 @@ def train_soft(side: str, q: float, output_dir: str, *, name: str, data_path: st
     model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.float32 if cpu else torch.bfloat16,
                                                  use_kernels=False)
     set_seed(init_seed)
-    model = get_peft_model(model, lora_config())
+    if init_adapter is None:
+        model = get_peft_model(model, lora_config())
+    else:
+        model = load_trainable_adapter(model, init_adapter, model_id)
     init_sha = trainable_sha256(model)
     args = TrainingArguments(
         **_shared_args(output_dir, max_steps=max_steps, lr=p3.WARM_LR, cpu=cpu),
@@ -476,8 +503,11 @@ def train_soft(side: str, q: float, output_dir: str, *, name: str, data_path: st
                 objective=objective, dataset=data_path, dataset_sha256=sha256_file(data_path),
                 order_seed=order_seed, example_order_sha256=order,
                 n_examples=len(items), max_steps=max_steps, lr=p3.WARM_LR, batch=p3.WARM_BATCH,
-                init_seed=init_seed, lora_init_sha256=init_sha, eos_token_id=tok.eos_token_id,
-                save_steps=steps, world_size=1, **probe_meta)
+                init_seed=None if init_adapter else init_seed, lora_init_sha256=init_sha,
+                start_adapter=init_adapter, optimizer_state="fresh",
+                start_adapter_sha256=None if init_adapter is None else sha256_file(
+                    os.path.join(init_adapter, "adapter_model.safetensors")),
+                eos_token_id=tok.eos_token_id, save_steps=steps, world_size=1, **probe_meta)
     trainer.train()
     final = os.path.join(output_dir, "final")
     trainer.save_model(final)

@@ -15,7 +15,8 @@ Part B (seeds, advisor 2026-12-14): the sweep's setup at q = 0.62 ... 0.66 on bo
 only in the LoRA init seed (B1, the twin file's order), then 20 that differ only in the data-order seed (B2, V1's
 init). Never both at once. The commitment rule was adjusted once from Part A and frozen before any Part B run.
 
-Part C (hysteresis) comes after Part B, whose results fix its boundary q.
+Part C (hysteresis): a clean mixed and a clean committed source of one side continue under one common objective (V1's,
+at the boundary q) for 4x the original duration. Its sources and q are fixed from Parts A and B (HYST_DESIGN).
 
 Nothing here needs torch.
 """
@@ -154,6 +155,70 @@ def permuted_pairs(rows: list[dict], seed: int) -> list[dict]:
             raise ValueError(f"rows {a['id']} and {b['id']} are not order twins")
     random.Random(seed).shuffle(pairs)
     return [r for pair in pairs for r in pair]
+
+
+# --------------------------------------------------------------------------------------
+# Part C: hysteresis under a common objective (README 10.6). Each source (a finished V1-objective run: a sweep start or
+# a Part B seed run) continues from its final adapter with V1's objective at its side's boundary q, the twin file's
+# order, V1's optimiser and LR, for HYST_STEPS. The LR is constant with no warmup and the data order repeats every pass,
+# so checkpoints 256 and 512 of the one 1024-step run are the 1x and 2x readouts and the end is 4x. The optimiser state
+# starts fresh for every source (no run saved one). The sources and q are fixed from Parts A and B once B1 has been
+# inspected; until then HYST_DESIGN is None and only smoke tests run.
+# --------------------------------------------------------------------------------------
+HYST_STEPS = 4 * p3.WARM_STEPS  # 1024
+HYST_SAVE_STEPS = (p3.WARM_STEPS, 2 * p3.WARM_STEPS, HYST_STEPS)  # 1x, 2x, 4x (checkpoint-1024 is final/ again)
+HYST_ROLES = ("mixed", "committed")
+# {"A": {"q": 0.63, "mixed": "A62", "committed": "A65"}, "B": {...}}: per side, the common q and the two sources
+HYST_DESIGN: dict | None = None
+
+
+def source_start(source: str) -> str:
+    """The start of a Part C source: a directional sweep start (A62) or a Part B seed run (A63_i05 -> A63)."""
+    if "_" in source:
+        return parse_seed_run(source)[0]
+    if parse_start(source)[0] == "N":
+        raise ValueError("a Part C source leans one way: N50 is not one")
+    return source
+
+
+def hyst_run_name(source: str, q: float) -> str:
+    """A62_to63: source A62 continued at q = 0.63 of its own side (A63_i05_to63 for a Part B source)."""
+    start_name(source_start(source)[0], q)  # a valid level on the source's side
+    return f"{source}_to{p3.pct(q)}"
+
+
+def parse_hyst_run(name: str) -> tuple[str, str, float]:
+    """(source, side, q) of a Part C run name."""
+    source, sep, digits = name.rpartition("_to")
+    try:
+        if not sep or len(digits) != 2 or not digits.isdigit():
+            raise ValueError
+        side = source_start(source)[0]
+        q = int(digits) / 100
+        if hyst_run_name(source, q) != name:
+            raise ValueError
+    except ValueError:
+        raise ValueError(f"not a Part C run name: {name!r} (e.g. A62_to63, A63_i05_to63)") from None
+    return source, side, q
+
+
+def hyst_runs(design: dict | None = None) -> list[dict]:
+    """The design's runs, side A first: {side, q, role, source, name}. Checks every side has both roles, sources of
+    its own side, and two different sources."""
+    design = HYST_DESIGN if design is None else design
+    if design is None:
+        raise ValueError("Part C's sources and q are not fixed yet (basin.HYST_DESIGN; README 10.6)")
+    out = []
+    for side in sorted(design):
+        d = design[side]
+        if side not in ("A", "B") or set(d) != {"q", *HYST_ROLES} or d["mixed"] == d["committed"]:
+            raise ValueError(f"bad Part C design for side {side}: {d}")
+        for role in HYST_ROLES:
+            if source_start(d[role])[0] != side:
+                raise ValueError(f"Part C source {d[role]} is not on side {side}")
+            out.append({"side": side, "q": d["q"], "role": role, "source": d[role],
+                        "name": hyst_run_name(d[role], d["q"])})
+    return out
 
 
 # --------------------------------------------------------------------------------------

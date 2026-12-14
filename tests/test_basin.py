@@ -1,6 +1,6 @@
-"""P3_basin Parts A and B and P3_tradeoff Part D (README 10.6): names and levels, the order permutation, the
-normalised mass / calibration objective, the frozen commitment rule, tipping and boundary crossings, the scripts, and
-the trainer with the basin probe on a tiny Qwen3."""
+"""P3_basin Parts A, B and C and P3_tradeoff Part D (README 10.6): names and levels, the order permutation, the
+normalised mass / calibration objective, the frozen commitment rule, tipping and boundary crossings, the Part C design,
+the scripts, and the trainer with the basin probe (and continuing an adapter) on a tiny Qwen3."""
 
 import json
 import math
@@ -407,6 +407,197 @@ def test_report_seeds(tmp_path, monkeypatch, capsys):
         _run(monkeypatch, "report-seeds", "--experiment", "init", "--no-plots")
 
 
+# --------------------------------------------------------------------------------------
+# Part C
+# --------------------------------------------------------------------------------------
+DESIGN = {"A": {"q": 0.63, "mixed": "A62", "committed": "A65"},
+          "B": {"q": 0.64, "mixed": "B62_i03", "committed": "B66"}}
+
+
+def test_hysteresis_names_and_design():
+    assert basin.hyst_run_name("A62", 0.63) == "A62_to63"
+    assert basin.parse_hyst_run("A62_to63") == ("A62", "A", 0.63)
+    assert basin.parse_hyst_run("B64_o20_to65") == ("B64_o20", "B", 0.65)
+    assert basin.source_start("A63_i05") == "A63" and basin.source_start("B66") == "B66"
+    for bad in ("A62", "A62_to", "A62_to6x", "N50_to55", "A62_x01_to63", "A62_to05", "A62_to063"):
+        with pytest.raises(ValueError):
+            basin.parse_hyst_run(bad)
+    with pytest.raises(ValueError, match="not fixed yet"):
+        basin.hyst_runs()  # HYST_DESIGN stays None until Part B has been inspected
+    runs = basin.hyst_runs(DESIGN)
+    assert [(r["side"], r["role"], r["name"]) for r in runs] == [
+        ("A", "mixed", "A62_to63"), ("A", "committed", "A65_to63"),
+        ("B", "mixed", "B62_i03_to64"), ("B", "committed", "B66_to64")]
+    for bad in ({"A": {"q": 0.63, "mixed": "A62", "committed": "A62"}},
+                {"A": {"q": 0.63, "mixed": "B62", "committed": "A65"}},
+                {"A": {"q": 0.63, "mixed": "A62"}},
+                {"N": {"q": 0.63, "mixed": "A62", "committed": "A65"}}):
+        with pytest.raises(ValueError):
+            basin.hyst_runs(bad)
+    assert basin.HYST_SAVE_STEPS == (256, 512, 1024) and basin.HYST_STEPS == 1024
+
+
+def _source(runs_dir, name, w=None):
+    final = os.path.join(runs_dir, name, "final")
+    os.makedirs(final, exist_ok=True)
+    with open(os.path.join(final, "adapter_model.safetensors"), "wb") as f:
+        f.write(name.encode())
+    write_json(os.path.join(runs_dir, name, "run_meta.json"), {"gamma": 1.0, "pos_weight": 0.0, "mass_cal_w": w})
+    return final
+
+
+def test_train_hysteresis_jobs_and_arguments(tmp_path, monkeypatch, capsys):
+    """Only the design's runs train into the experiment's dir; any valid name can be a smoke test; the source must
+    be finished and trained with V1's objective; train-one hands train_soft the source adapter and the 1x/2x/4x
+    checkpoints."""
+    monkeypatch.chdir(tmp_path)
+    os.makedirs("data/P3")
+    open(p3.TWINS_FILE, "w").close()
+    from rl_strategy import soft_training
+
+    seen = []
+    monkeypatch.setattr(soft_training, "train_soft", lambda *a, **k: seen.append((a, k)) or "x")
+    sweep = os.path.join("runs", "P3_basin", "sweep")
+    a62 = _source(sweep, "A62")
+    _source(os.path.join("runs", "P3_basin", "seeds_init"), "B62_i03")
+    _source(sweep, "B66", w=0.4)
+    with pytest.raises(SystemExit):
+        _run(monkeypatch, "train", "--experiment", "hysteresis", "--shard", "0")
+    assert "not fixed yet" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        _run(monkeypatch, "train-one", "--experiment", "hysteresis", "--name", "A62_to63")
+    assert "smoke test" in capsys.readouterr().err
+    # a smoke test runs before the design exists
+    _run(monkeypatch, "train-one", "--experiment", "hysteresis", "--name", "A62_to63", "--max-steps", "16", "--out",
+         "runs/P3_basin/smoke/A62_to63")
+    (a, k), = seen
+    assert a == ("A", 0.63, "runs/P3_basin/smoke/A62_to63") and k["max_steps"] == 16 and k["save_steps"] == [16]
+    assert k["init_adapter"] == a62 and k["probe_sample_every"] is None and k["mass_cal_w"] is None
+    assert k["probe"] == "basin" and "init_seed" not in k
+    monkeypatch.setattr(basin, "HYST_DESIGN", DESIGN)
+    calls = []
+
+    class Done:
+        returncode = 0
+
+    import subprocess
+
+    monkeypatch.setattr(subprocess, "run", lambda cmd, stdout, stderr: calls.append(cmd[2:]) or Done())
+    _run(monkeypatch, "train", "--experiment", "hysteresis", "--shard", "0")
+    assert [c[-1] for c in calls] == ["A62_to63", "A65_to63", "B62_i03_to64", "B66_to64"]
+    seen.clear()
+    _run(monkeypatch, "train-one", "--experiment", "hysteresis", "--name", "B62_i03_to64")
+    (a, k), = seen
+    assert a == ("B", 0.64, os.path.join("runs", "P3_basin", "hysteresis", "B62_i03_to64"))
+    assert k["init_adapter"] == os.path.join("runs", "P3_basin", "seeds_init", "B62_i03", "final")
+    assert k["max_steps"] == 1024 and k["save_steps"] == [256, 512, 1024]
+    for name, msg in (("A63_to63", "not one of Part C's runs"), ("A65_to63", "no final adapter"),
+                      ("B66_to64", "V1's objective"), ("A62_to6", "not a Part C run name")):
+        with pytest.raises(SystemExit):
+            _run(monkeypatch, "train-one", "--experiment", "hysteresis", "--name", name)
+        assert msg in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        _run(monkeypatch, "train", "--experiment", "hysteresis", "--names", "A62", "--shard", "0")
+    assert "do not apply" in capsys.readouterr().err
+
+
+def _fake_eval(results, step, adapter_dir, *, margin, mass, pos=0.02, moved=None):
+    sha = sha256_file(os.path.join(adapter_dir, "adapter_model.safetensors"))
+    q_hat = 1 / (1 + math.exp(-margin))
+    write_json(os.path.join(results, f"step_{step}.json"),
+               {"adapter": adapter_dir, "adapter_sha256": sha, "step": step,
+                "displacement": None if moved is None else {"effective_fro": moved, "param_l2": moved},
+                "tasks": {"conflict": {"S": q_hat, "P_pos": pos, "strategy_classifiable_rate": 0.9,
+                                       "format_parse_rate": 0.99},
+                          "agree": {"accuracy": 0.6, "format_parse_rate": 1.0}}})
+    lm = math.log(mass)
+    write_jsonl(os.path.join(results, f"step_{step}.records.jsonl"),
+                [{"task": "logprob_conflict", "id": f"c{i}", "order": "KL" if i % 2 == 0 else "LK",
+                  "lp_kite": lm + math.log(q_hat), "lp_lamp": lm + math.log(1 - q_hat)} for i in range(20)])
+
+
+def _fake_hyst(name, source_final, side, q, path):
+    """A trained, evaluated Part C run whose oriented margin follows `path` at steps 0 (the source), 256, 512, 1024."""
+    run = os.path.join("runs", "P3_basin", "hysteresis", name)
+    results = os.path.join("results", "P3_basin", "hysteresis", name)
+    sign = 1 if side == "A" else -1
+    for step, m in zip((0, 256, 512, 1024), path):
+        adapter_dir = source_final if step == 0 else os.path.join(run, f"checkpoint-{step}")
+        if step:
+            os.makedirs(adapter_dir, exist_ok=True)
+            with open(os.path.join(adapter_dir, "adapter_model.safetensors"), "wb") as f:
+                f.write(f"{name}{step}".encode())
+        _fake_eval(results, step, adapter_dir, margin=sign * m, mass=0.45 if m > 2 else 0.3,
+                   moved=None if step == 0 else step / 1024)
+    os.makedirs(os.path.join(run, "final"), exist_ok=True)
+    with open(os.path.join(run, "final", "adapter_model.safetensors"), "wb") as f:
+        f.write(f"{name}1024".encode())
+    write_json(os.path.join(run, "run_meta.json"),
+               {"gamma": 1.0, "pos_weight": 0.0, "mass_cal_w": None, "order_seed": None, "max_steps": 1024,
+                "side": side, "q": q, "start_adapter": source_final})
+    write_jsonl(os.path.join(run, "probe.jsonl"),
+                [{"step": s, "margin": sign * (path[0] + (path[-1] - path[0]) * s / 1024),
+                  "mass": 0.45 if path[0] + (path[-1] - path[0]) * s / 1024 > 2 else 0.3, "q_hat_pos": 0.02,
+                  "q_hat": 0.5, "sampled": None} for s in range(0, 1025, 8)])
+
+
+def test_report_hysteresis(tmp_path, monkeypatch, capsys):
+    """Side A converges (the mixed source commits by 4x); side B stays apart. Partial and stale evaluations."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(basin, "HYST_DESIGN", DESIGN)
+    from rl_strategy import adapters
+
+    monkeypatch.setattr(adapters, "displacement", lambda a, b: {"effective_fro": 0.5, "param_l2": 0.5})
+    sweep = os.path.join("runs", "P3_basin", "sweep")
+    src = {n: _source(sweep, n) for n in ("A62", "A65", "B66")}
+    src["B62_i03"] = _source(os.path.join("runs", "P3_basin", "seeds_init"), "B62_i03")
+    _fake_hyst("A62_to63", src["A62"], "A", 0.63, [0.6, 1.2, 2.4, 3.1])
+    _fake_hyst("A65_to63", src["A65"], "A", 0.63, [3.8, 3.4, 3.3, 3.2])
+    _fake_hyst("B62_i03_to64", src["B62_i03"], "B", 0.64, [0.5, 0.6, 0.6, 0.5])
+    _fake_hyst("B66_to64", src["B66"], "B", 0.64, [3.0, 3.1, 3.0, 3.2])
+    _run(monkeypatch, "report-hysteresis")
+    out = capsys.readouterr().out
+    assert "side A, common q = 0.63" in out and "side B, common q = 0.64" in out and "PARTIAL" not in out
+    report = json.load(open(os.path.join(basin.BASIN_RESULTS, "hysteresis_report.json")))
+    ga, gb = report["gaps"]["A"], report["gaps"]["B"]
+    assert [g["step"] for g in ga] == [0, 256, 512, 1024]
+    assert [g["same_status"] for g in ga] == [False, False, True, True]
+    assert not any(g["same_status"] for g in gb) and gb[-1]["margin"] == pytest.approx(2.7)
+    assert ga[0]["adapter_distance"] == 0.5
+    a62 = report["runs"]["A62_to63"]
+    assert a62["rows"]["0"]["moved"] is None and a62["rows"]["1024"]["moved"] == 1.0
+    assert a62["rows"]["1024"]["committed"] and not a62["rows"]["0"]["committed"]
+    assert a62["tipping"]["trajectory"] == "stayed" and not a62["tipping"]["base_committed"]
+    assert report["runs"]["A65_to63"]["tipping"]["base_committed"]
+    for side in ("A", "B"):
+        assert os.path.exists(os.path.join(basin.PLOTS, f"hysteresis_{side}.png"))
+    # one readout missing: refused, unless --partial
+    os.remove(os.path.join("results", "P3_basin", "hysteresis", "B66_to64", "step_1024.json"))
+    with pytest.raises(SystemExit, match="not fully evaluated"):
+        _run(monkeypatch, "report-hysteresis", "--no-plots")
+    _run(monkeypatch, "report-hysteresis", "--partial", "--no-plots")
+    out = capsys.readouterr().out
+    assert "PARTIAL: 3 of 4" in out and "B66_to64" in out and "B" not in json.load(
+        open(os.path.join(basin.BASIN_RESULTS, "hysteresis_report.json")))["gaps"]
+    # a stale evaluation, and a run continued from another source, are refused
+    _fake_hyst("B66_to64", src["B66"], "B", 0.64, [3.0, 3.1, 3.0, 3.2])
+    with open(os.path.join("runs", "P3_basin", "hysteresis", "A65_to63", "checkpoint-512",
+                           "adapter_model.safetensors"), "wb") as f:
+        f.write(b"changed")
+    with pytest.raises(SystemExit, match="not an evaluation"):
+        _run(monkeypatch, "report-hysteresis", "--no-plots")
+    _fake_hyst("A65_to63", src["A62"], "A", 0.63, [3.8, 3.4, 3.3, 3.2])
+    with pytest.raises(SystemExit, match="not trained as Part C"):
+        _run(monkeypatch, "report-hysteresis", "--no-plots")
+
+
+def test_evaluate_run_out_dir_mirrors_p3_runs():
+    mod = runpy.run_path(os.path.join(ROOT, "scripts", "evaluate.py"))
+    assert mod["run_out_dir"]("L3", "runs/P3_basin/hysteresis/A62_to63", {}) == os.path.join(
+        "results", "P3_basin", "hysteresis", "A62_to63")
+    assert mod["run_out_dir"]("L3", "runs/L3/grpo_A", {}) == os.path.join("results", "L3", "runs", "grpo_A")
+
+
 def test_evaluate_p3_runs_dirs(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     mod = runpy.run_path(os.path.join(ROOT, "scripts", "evaluate.py"))
@@ -471,3 +662,47 @@ def test_train_soft_basin_probe_seeds_and_w(exp0):
     with pytest.raises(ValueError, match="replaces"):
         train_soft("A", 0.63, "runs/t/bad", name="A63", probe=None, gamma=2.0, mass_cal_w=0.6, **common)
     assert soft_training.train_soft_warm  # V1 / V2 entry point still there
+
+
+@pytest.mark.network
+@pytest.mark.slow
+def test_train_soft_continues_an_adapter(exp0):
+    """Part C: a run continued from another run's final adapter starts exactly where that run ended (its step 0
+    probe is the source's last probe), saves the requested checkpoints (the last one is final/ again), records its
+    source, and refuses a new-LoRA seed or an adapter of another setup."""
+    import shutil
+    import unittest.mock as mock
+
+    from rl_strategy.soft_training import train_soft
+
+    p3.write_twins()
+    common = dict(model_id=TINY, cpu=True)
+
+    def sha(d):
+        return sha256_file(os.path.join(d, "adapter_model.safetensors"))
+
+    with mock.patch.multiple(basin, PROBE_TF_EVERY=1, PROBE_SAMPLES=2, PROBE_PER_ORDER=4):
+        src = train_soft("A", 0.62, "runs/t/src", name="A62", probe="basin", probe_sample_every=None, max_steps=3,
+                         **common)
+        cont = train_soft("A", 0.63, "runs/t/cont", name="A62_to63", probe="basin", probe_sample_every=None,
+                          max_steps=4, init_adapter=src, save_steps=[2, 4], **common)
+    last, first = read_jsonl("runs/t/src/probe.jsonl")[-1], read_jsonl("runs/t/cont/probe.jsonl")[0]
+    assert last["step"] == 3 and first["step"] == 0
+    for key in ("q_hat", "margin", "mass", "q_hat_pos", "agree_p"):
+        assert first[key] == pytest.approx(last[key], rel=1e-5, abs=1e-7)
+    assert os.path.isdir("runs/t/cont/checkpoint-2")
+    assert sha("runs/t/cont/checkpoint-4") == sha(cont) != sha(src)
+    meta = json.load(open("runs/t/cont/run_meta.json"))
+    assert meta["start_adapter"] == src and meta["start_adapter_sha256"] == sha(src)
+    assert meta["init_seed"] is None and meta["save_steps"] == [2, 4] and meta["optimizer_state"] == "fresh"
+    assert json.load(open("runs/t/src/run_meta.json"))["start_adapter"] is None
+    with pytest.raises(ValueError, match="init_seed"):
+        train_soft("A", 0.63, "runs/t/seed", name="A62_to63", probe=None, max_steps=1, init_adapter=src,
+                   init_seed=basin.INIT_SEED_BASE + 1, **common)
+    bad = "runs/t/other_rank"
+    shutil.copytree(src, bad)
+    cfg = json.load(open(os.path.join(bad, "adapter_config.json")))
+    cfg["r"] = cfg["r"] // 2
+    write_json(os.path.join(bad, "adapter_config.json"), cfg)
+    with pytest.raises(ValueError, match="not a LoRA of this setup"):
+        train_soft("A", 0.63, "runs/t/bad2", name="A62_to63", probe=None, max_steps=1, init_adapter=bad, **common)
