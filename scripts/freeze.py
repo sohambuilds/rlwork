@@ -23,8 +23,8 @@ FREEZES = {
 }
 # sha256 of results/freeze/<name>.json, recorded here (committed) after `write` ran on the server
 FROZEN_MANIFEST_SHA256 = {
-    "exp0": None,
-    "p3warm": None,
+    "exp0": "396d1191a52631c8eb110220f4945e942ba4297a1399df35c8c0a84feb3a78ea",
+    "p3warm": "11d5462053b15557a107de48e73d86bcaee24fef1b192b2d3ba03469c70b8880",
 }
 
 

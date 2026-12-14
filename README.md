@@ -731,7 +731,8 @@ uv run python scripts/freeze.py check exp0
 writable; that warning means nothing if you run as root, since root can write anyway. Re-run `check` before any
 analysis that reads Experiment 0.
 
-Manifest sha256: *(pending)*.
+Manifest sha256: `396d1191a52631c8eb110220f4945e942ba4297a1399df35c8c0a84feb3a78ea` (written 2026-12-12; recorded
+2026-12-14).
 
 ### 10.1 Phases (advisor-authorised order)
 
@@ -741,7 +742,7 @@ Manifest sha256: *(pending)*.
 | 1 | response curves on Experiment 0 ([docs/P1_spec.md](docs/P1_spec.md)) | no | done and frozen (10.4) |
 | 2 | mechanism matrix (below; primary outcome in 10.4), into `runs/P2_mechanism` and `results/P2_mechanism` | yes | arms not built yet; the next build (advisor 2026-12-13: continue in parallel, do not pause) |
 | 3 | soft-label intermediate starts (10.2); the m0 → m_T mapping measured directly, held-out q levels designated before training (10.4); GRPO and SFT | yes | **construction search closed (advisor, 2026-12-13).** V1 failed the continuum checks (10.2); V2 (10.5): γ removes the jump but costs mass, and the γ × λ grid has no passing or near-passing variant. V1 and V2 are frozen artifacts (`freeze.py p3warm`); no RL from any of them |
-| 3b | P3_basin and P3_tradeoff (10.6): is V1's jump a sharp transition, a basin / path dependence, or a steep ordinary response; and does the mass-vs-calibration trade-off cause it | yes | Part A done (2026-12-14): side A jumps between q 0.62 and 0.63, side B is graded; commitment rule frozen; Part D running; Part B built (B1 next); C after B |
+| 3b | P3_basin and P3_tradeoff (10.6): is V1's jump a sharp transition, a basin / path dependence, or a steep ordinary response; and does the mass-vs-calibration trade-off cause it | yes | Part A done (2026-12-14): side A jumps between q 0.62 and 0.63, side B is graded; commitment rule frozen; Part D done (2026-12-14): higher w lowers mass and commitment on both sides, lower w commits A but sends B60–B65 positional; Part B built (B1 next); C after B |
 | 4 | generality: second task, Qwen3.5-4B, a non-Qwen model, another RL algorithm, reversal | yes | single-token task: tokenizer audit and generator to be built in parallel (10.6, Part E) |
 
 **Phase 2: the mechanism matrix.** Every arm runs from the Experiment 0 starts, with their data, LoRA init, LR and
@@ -1657,6 +1658,9 @@ chmod -R a-w data/P3 runs/P3 results/P3 results/freeze/p3warm.json
 uv run python scripts/freeze.py check p3warm
 ```
 
+Done 2026-12-14. Manifest sha256 `11d5462053b15557a107de48e73d86bcaee24fef1b192b2d3ba03469c70b8880`; every file under
+the three roots is read-only.
+
 A short GPU smoke test: 16 steps into a separate directory. Its log shows how long the probe takes, and
 `probe.jsonl` should have rows at steps 0, 8 and 16, with `sampled` at 0 and 16.
 
@@ -1803,6 +1807,48 @@ CUDA_VISIBLE_DEVICES=2 nohup uv run python scripts/evaluate.py --difficulty L3 -
 ```bash
 uv run python scripts/p3_basin.py report-tradeoff
 ```
+
+**Part D result (2026-12-14).** `report-tradeoff`, plus the probe trajectories in `tradeoff_report.json`. One
+deterministic run per cell; w = 0.5 is Part A's. "Committed" is the frozen rule.
+
+Endpoints, summed over the 8 starts (A and B at 60, 63, 65 and 67):
+
+| w | mean mass | mass range | committed | strong | probe peak margin |
+|---|---|---|---|---|---|
+| 0.40 | 0.410 | 0.344–0.479 | 5 / 8 | 5 / 8 | 0.98–7.27 |
+| 0.50 | 0.348 | 0.292–0.446 | 6 / 8 | 3 / 8 | 3.96–6.40 |
+| 0.60 | 0.299 | 0.265–0.334 | 1 / 8 | 0 / 8 | 2.29–4.54 |
+| 0.67 | 0.261 | 0.217–0.315 | 0 / 8 | 0 / 8 | 2.02–3.55 |
+| 0.75 | 0.179 | 0.089–0.238 | 0 / 8 | 0 / 8 | 1.50–3.32 |
+| 0.80 | 0.142 | 0.072–0.180 | 0 / 8 | 0 / 8 | 1.05–2.32 |
+
+1. **Raising w lowers both mass and commitment, on both sides.**
+   * Mean endpoint mass falls monotonically with w.
+   * At w = 0.60, only B67's endpoint is committed, and only just (margin +2.02).
+   * Five w = 0.60 runs (A65, A67, B63, B65, B67) meet the rule at some training probe but not at the last one.
+   * From w = 0.67 on, no run meets the rule at any training probe.
+   * w = 0.67, 0.75 and 0.80 are close to step 4's γ = 2, 3 and 4. They repeat its result: the commitment goes, and
+     mass goes with it, below 0.25 at most endpoints for w ≥ 0.75.
+2. **Lowering w (0.40) moves side A toward commitment.**
+   * A60, A63, A65 and A67 all commit by about step 40 and stay committed.
+   * Endpoint margins are +3.68 to +4.67, with mass 0.42–0.48 (strong).
+   * A60 is not committed under V1 (w = 0.5), so A's transition moves below 0.60.
+3. **On side B, lowering w leads to the positional solution instead.**
+   * B60, B63 and B65 are positional at every training probe. They end at teacher-forced position 0.46–0.59, margin
+     +0.33 to +0.88, mass 0.34–0.40: not committed.
+   * Only B67 commits, after a long positional stretch and 11 boundary crossings.
+   * So under more mass pressure, side B's alternative to commitment is the order-following shortcut, not a mixed
+     state. Both commitment and position keep mass high.
+   * **A possible reason, untested.** The base model is itself positional (step 0: q̂ 0.94 on KITE-first prompts,
+     0.17 on LAMP-first, position 0.77). Committing to LAMP means overturning the more extreme of the two.
+4. **Agree accuracy does not move with w:** 0.53–0.65 in every cell.
+5. **Every run passes through a positional phase early.** It shows at the first probes (steps 8–16) at every w, and
+   higher w leaves it sooner.
+
+**Against the advisor's decision rule.**
+* "A higher w lowers commitment and mass": yes, on both sides.
+* "A lower w moves states toward commitment": yes on side A, no on side B at 60–65, where states go positional.
+* "Both reproduce across seeds": not tested. These are single runs.
 
 Part B1: the LoRA-init seeds, 200 runs, one command per GPU (two GPUs here; with three, use `--num-shards 3`).
 Jobs go seed by seed over the ten starts, so a partial report stays balanced, and finished runs are skipped.
