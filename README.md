@@ -1937,6 +1937,59 @@ commands, which name the runs, are added here at that point. Then:
 uv run python scripts/p3_basin.py report-hysteresis
 ```
 
+### 10.7 Experiment 0 re-analysis: is the conflict margin only sharpness? (faculty review, 2026-12-14)
+
+A senior faculty member reviewed the status report (`docs/report_2026-12-14.md`). His first item needs no training:
+plot the conflict margin against sharpness on the agree prompts, for both methods. One shared curve would mean GRPO is
+only further along the same path as SFT. `scripts/e0_sharpness.py` does this on Experiment 0's frozen evaluations of
+all 14 runs (the SFT control and the main GRPO run from each start, plus the 5 rollout seeds). Every file it reads is
+checked against the frozen manifest; it writes only to `results/E0_reanalysis` and `plots/E0_reanalysis`. It is
+exploratory and descriptive: added after the results it re-reads.
+
+```bash
+uv run python scripts/e0_sharpness.py collect
+```
+
+```bash
+uv run python scripts/e0_sharpness.py report
+```
+
+Sharpness axes, all from the existing evaluations:
+* mean p(correct) on the agree prompts (competence);
+* mean log p(correct) on the agree prompts (not monotone: it falls late, as missed prompts become confidently wrong);
+* the Rényi-2 entropy of the sampled answer on the agree prompts, −log Σ p(y)², estimated from the share of equal pairs
+  among the 4 samples per prompt;
+* KL(π_t ‖ π_0) along the correct answer on the agree prompts;
+* the log p of random wrong answers on the conflict prompts (tail suppression, the decomposition's d_rand);
+* LoRA displacement.
+
+**Result (2026-12-14).** GRPO − SFT change of the start's own margin at matched x, mean over 10 matched levels (nats):
+
+| x | A: main, r1–r5 | B: main, r1–r5 | GRPO's final change reached beyond SFT's range (A / B, main) |
+|---|---|---|---|
+| step (late 40–120, for reference) | +1.61 | +2.34 | – |
+| agree entropy (Rényi-2) | −0.07 to +0.03 | −0.03 to +0.07 | 33% / 42% |
+| agree KL from step 0 | −0.04 to +0.02 | −0.10 to +0.01 | 33% / 31% |
+| agree mean p(correct) | +0.08 to +0.17 | +0.08 to +0.22 | 4% / 12% |
+| LoRA displacement | +0.06 to +0.14 | +0.22 to +0.28 | 4% / 25% |
+
+1. **Against the sharpness of the answer distribution on the agree prompts, GRPO and SFT trace one curve.** At equal
+   entropy or KL, the margins agree within 0.1 nats in all 6 GRPO runs and both starts. GRPO goes further: a third to
+   a half of its final margin change happens at entropies the SFT control never reaches (seeds: 34–49%).
+2. **Against competence they part at the plateau.** While p(correct) rises, the curves coincide; once it levels off
+   (about 0.65), GRPO's margin keeps rising at almost constant competence. That is why the matched-accuracy statistic
+   of section 8 was carried by its last level.
+3. **In probability units** (conflict prompts, step 0 → 120): the typical prompt's alternative goes from 1 in 790
+   (A) / 980 (B) to 1 in 46,000 / 21,000 under SFT and 1 in 490,000 / 720,000 under GRPO (seeds: 1 in 0.25–5.7
+   million). The own answer gains only +0.42 to +0.68 nats. But the expected number of samples of the alternative per
+   1,000 rollouts barely moves on side A (4.0 → 2.9 SFT, 3.7 GRPO) and falls to 1.6 / 0.6 on side B.
+4. **Where the alternative keeps its probability.** On the 397 prompts whose readings differ by more than 10, the
+   alternative's mean probability falls about 10× under SFT and about 100× under GRPO on side A. On the 115 prompts with
+   readings within 10 of each other, it does not fall on side A (within 1–2: 0.031 → 0.054 under GRPO). There the
+   alternative is a near-miss of the preferred answer, which Phase 1 found is protected. On a few of them the model
+   cannot compute its own answer (p ≈ 0.03), and GRPO sharpens onto its modal answer, which is the alternative
+   (one prompt: 0.15 → 0.94).
+
 ## Diagnostics
 
 `inspect_samples.py` sorts every sampled answer of a calibration reward run as y / x / a·x / x+b / a / b /
