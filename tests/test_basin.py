@@ -1,5 +1,6 @@
-"""P3_basin Part A and P3_tradeoff Part D (README 10.6): names and levels, the order permutation, the normalised
-mass / calibration objective, tipping, the scripts, and the trainer with the basin probe on a tiny Qwen3."""
+"""P3_basin Parts A and B and P3_tradeoff Part D (README 10.6): names and levels, the order permutation, the
+normalised mass / calibration objective, the frozen commitment rule, tipping and boundary crossings, the scripts, and
+the trainer with the basin probe on a tiny Qwen3."""
 
 import json
 import math
@@ -41,6 +42,27 @@ def test_names_and_levels():
             basin.w_name(bad)
     with pytest.raises(ValueError):
         basin.parse_w("x0.4")
+
+
+def test_seed_names_levels_and_wilson():
+    assert basin.SEED_Q == (0.62, 0.63, 0.64, 0.65, 0.66) and basin.N_SEEDS == 20
+    assert basin.SEED_STARTS == ("A62", "B62", "A63", "B63", "A64", "B64", "A65", "B65", "A66", "B66")
+    assert basin.seed_run_name("A62", "init", 1) == "A62_i01" and basin.seed_run_name("B66", "order", 20) == "B66_o20"
+    assert basin.parse_seed_run("B64_o07") == ("B64", "order", 7)
+    for bad in ("A62", "A62_x01", "A62_i1", "A62_i001", "N50_i01", "A62_i00", "A62-i01"):
+        with pytest.raises(ValueError):
+            basin.parse_seed_run(bad)
+    # one source of randomness at a time; the other stays at V1's
+    assert basin.seed_kwargs("init", 3) == {"init_seed": basin.INIT_SEED_BASE + 3, "order_seed": None}
+    assert basin.seed_kwargs("order", 3) == {"init_seed": p3.WARM_INIT_SEED, "order_seed": basin.ORDER_SEED_BASE + 3}
+    assert basin.INIT_SEED_BASE + 1 != p3.WARM_INIT_SEED
+    with pytest.raises(ValueError):
+        basin.seed_kwargs("both", 1)
+    lo, hi = basin.wilson(3, 20)
+    assert (round(lo, 3), round(hi, 3)) == (0.052, 0.36)
+    assert basin.wilson(0, 20)[0] == 0.0 and basin.wilson(20, 20)[1] == 1.0
+    with pytest.raises(ValueError):
+        basin.wilson(3, 0)
 
 
 def test_permuted_pairs_keeps_twins_and_balance(exp0):
@@ -99,21 +121,50 @@ def test_mass_calibration_objective():
 
 
 def _probe_rows(margins, masses, pos=0.02):
+    """Probe rows at steps 0, 8, 16, ...; the step 0 row is the base model."""
     return [{"step": 8 * i, "margin": m, "mass": s, "q_hat_pos": pos} for i, (m, s) in enumerate(zip(margins, masses))]
 
 
-def test_tipping_and_largest_jump():
+def test_commitment_rule_is_frozen():
+    assert basin.COMMIT_RULE_FROZEN
+    assert (basin.COMMIT_MIN_MARGIN, basin.COMMIT_MIN_MASS, basin.COMMIT_MAX_POSITION) == (2.0, 0.25, 0.10)
+    assert basin.STRONG_COMMIT_MIN_MASS == 0.35
+    row = {"margin": 3.2, "mass": 0.345, "q_hat_pos": 0.024}  # A68's endpoint in Part A
+    assert basin.committed("A", row) and not basin.committed("A", row, basin.STRONG_COMMIT_MIN_MASS)
+    assert not basin.committed("B", row)  # oriented: B wants a negative margin
+    assert not basin.committed("A", {**row, "q_hat_pos": 0.11}) and not basin.committed("A", {**row, "margin": 1.99})
+
+
+def test_tipping_crossings_and_largest_jump():
     # mixed, then tips at step 16 and stays committed
     t = basin.tipping("A", _probe_rows([0.3, 0.8, 2.4, 3.1, 3.0], [0.2, 0.3, 0.38, 0.45, 0.46]))
     assert t["first_commit_step"] == 16 and t["stable_commit_step"] == 16 and t["committed_at_end"]
     assert t["peak_margin"] == 3.1 and t["peak_step"] == 24
-    # B side: overshoots (committed at 8) and recovers -> first 8, never stable
+    assert (t["trajectory"], t["entries"], t["exits"], t["crossings"]) == ("stayed", 1, 0, 1)
+    # B side: overshoots (committed at 8) and recovers -> first 8, never stable: committed -> escaped
     t = basin.tipping("B", _probe_rows([-0.2, -2.5, -1.0, -0.6], [0.2, 0.4, 0.33, 0.31]))
     assert t["first_commit_step"] == 8 and t["stable_commit_step"] is None and not t["committed_at_end"]
-    assert t["peak_margin"] == 2.5
+    assert t["peak_margin"] == 2.5 and (t["trajectory"], t["crossings"]) == ("escaped", 2)
+    # committed -> escaped -> recommitted, ending committed
+    t = basin.tipping("A", _probe_rows([0.0, 2.5, 1.0, 1.5, 2.6, 2.8], [0.3] * 6))
+    assert (t["trajectory"], t["entries"], t["exits"], t["crossings"]) == ("recommitted", 2, 1, 3)
+    assert t["first_commit_step"] == 8 and t["stable_commit_step"] == 32
+    # in and out twice, ending out: escaped, with its crossings
+    t = basin.tipping("A", _probe_rows([0.0, 2.5, 1.0, 2.5, 1.0], [0.3] * 5))
+    assert (t["trajectory"], t["entries"], t["crossings"]) == ("escaped", 2, 4)
+    # the step 0 row is the base model: reported, never counted (a committed base does not make a crossing)
+    t = basin.tipping("A", _probe_rows([2.5, 0.5, 0.6], [0.3] * 3))
+    assert t["base_committed"] and t["trajectory"] == "never" and t["first_commit_step"] is None
+    assert t["peak_margin"] == 0.6 and t["peak_step"] == 16
+    # the strong rule (mass >= 0.35) as a sensitivity analysis
+    rows = _probe_rows([0.0, 2.5, 2.6], [0.3, 0.30, 0.40])
+    assert basin.tipping("A", rows)["stable_commit_step"] == 8
+    assert basin.tipping("A", rows, basin.STRONG_COMMIT_MIN_MASS)["stable_commit_step"] == 16
     # large margin but positional, or committed margin without mass: not committed
-    assert basin.tipping("A", _probe_rows([3.0], [0.5], pos=0.3))["first_commit_step"] is None
-    assert basin.tipping("A", _probe_rows([3.0], [0.2]))["first_commit_step"] is None
+    assert basin.tipping("A", _probe_rows([0.0, 3.0], [0.5, 0.5], pos=0.3))["trajectory"] == "never"
+    assert basin.tipping("A", _probe_rows([0.0, 3.0], [0.2, 0.2]))["first_commit_step"] is None
+    with pytest.raises(ValueError, match="after step 0"):
+        basin.tipping("A", _probe_rows([3.0], [0.5]))
     jump = basin.largest_jump([0.5, 0.6, 0.65, 0.7], [0.0, 0.5, 3.8, 4.0])
     assert (jump["from"], jump["to"]) == (0.6, 0.65) and jump["margin_step"] == pytest.approx(3.3)
     assert jump["requested_logit_step"] == pytest.approx(p3.logit(0.65) - p3.logit(0.6))
@@ -162,10 +213,53 @@ def test_train_jobs_and_guards(tmp_path, monkeypatch, capsys):
     with pytest.raises(SystemExit):
         _run(monkeypatch, "train-one", "--experiment", "sweep", "--name", "A63", "--max-steps", "2")
     assert "smoke test" in capsys.readouterr().err
+    # Part B: seed by seed over the ten starts, 200 jobs per kind
+    calls.clear()
+    _run(monkeypatch, "train", "--experiment", "seeds-init", "--shard", "0")
+    assert len(calls) == 200 and calls[0] == ["train-one", "--experiment", "seeds-init", "--name", "A62_i01"]
+    assert [c[-1] for c in calls[:11]] == [f"{n}_i01" for n in basin.SEED_STARTS] + ["A62_i02"]
+    calls.clear()
+    _run(monkeypatch, "train", "--experiment", "seeds-order", "--names", "B64", "--seeds", "3", "4", "--shard", "1",
+         "--num-shards", "2")
+    assert calls == [["train-one", "--experiment", "seeds-order", "--name", "B64_o04"]]
+    for argv, msg in ((["--experiment", "sweep", "--seeds", "1"], "--seeds belongs"),
+                      (["--experiment", "seeds-init", "--seeds", "0"], "1 .. 99"),
+                      (["--experiment", "seeds-init", "--names", "N50"], "Part B starts"),
+                      (["--experiment", "seeds-init", "--w", "0.4"], "--w belongs")):
+        with pytest.raises(SystemExit):
+            _run(monkeypatch, "train", *argv, "--shard", "0")
+        assert msg in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        _run(monkeypatch, "train-one", "--experiment", "seeds-init", "--name", "A62_o01")
+    assert "not seeds-init" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        _run(monkeypatch, "train-one", "--experiment", "seeds-init", "--name", "A62")
+    assert "Part B run name" in capsys.readouterr().err
 
 
-def _fake_run(runs, results, name, *, margin, mass, w=None, pos=0.02, acc=0.6, probe=None):
-    side, q = basin.parse_start(name)
+def test_train_one_seed_arguments(tmp_path, monkeypatch):
+    """train-one hands each Part B run exactly one seed, V1's other one, and the ends-only sampled probe."""
+    monkeypatch.chdir(tmp_path)
+    from rl_strategy import soft_training
+
+    seen = []
+    monkeypatch.setattr(soft_training, "train_soft", lambda *a, **k: seen.append((a, k)) or "x")
+    _run(monkeypatch, "train-one", "--experiment", "seeds-init", "--name", "B64_i05")
+    _run(monkeypatch, "train-one", "--experiment", "seeds-order", "--name", "A66_o20")
+    _run(monkeypatch, "train-one", "--experiment", "sweep", "--name", "A63")
+    (a1, k1), (a2, k2), (a3, k3) = seen
+    assert a1 == ("B", 0.64, os.path.join("runs", "P3_basin", "seeds_init", "B64_i05"))
+    assert (k1["init_seed"], k1["order_seed"]) == (basin.INIT_SEED_BASE + 5, None)
+    assert a2[:2] == ("A", 0.66)
+    assert (k2["init_seed"], k2["order_seed"]) == (p3.WARM_INIT_SEED, basin.ORDER_SEED_BASE + 20)
+    assert k1["probe_sample_every"] is None and k2["probe_sample_every"] is None
+    assert k3["probe_sample_every"] == basin.PROBE_SAMPLE_EVERY and "init_seed" not in k3
+    assert all(k["probe"] == "basin" and k["max_steps"] == p3.WARM_STEPS and k["mass_cal_w"] is None
+               for k in (k1, k2, k3))
+
+
+def _fake_run(runs, results, name, *, margin, mass, w=None, pos=0.02, acc=0.6, probe=None,
+              init_seed=p3.WARM_INIT_SEED, order_seed=None):
     final = os.path.join(runs, name, "final")
     os.makedirs(final, exist_ok=True)
     with open(os.path.join(final, "adapter_model.safetensors"), "wb") as f:
@@ -182,7 +276,7 @@ def _fake_run(runs, results, name, *, margin, mass, w=None, pos=0.02, acc=0.6, p
                 [{"task": "logprob_conflict", "id": f"c{i}", "order": "KL" if i % 2 == 0 else "LK",
                   "lp_kite": lm + math.log(q_hat), "lp_lamp": lm + math.log(1 - q_hat)} for i in range(20)])
     write_json(os.path.join(runs, name, "run_meta.json"),
-               {"gamma": 1.0, "pos_weight": 0.0, "mass_cal_w": w, "init_seed": p3.WARM_INIT_SEED, "order_seed": None,
+               {"gamma": 1.0, "pos_weight": 0.0, "mass_cal_w": w, "init_seed": init_seed, "order_seed": order_seed,
                 "max_steps": p3.WARM_STEPS, "git": {"commit": "abc"}})
     rows = probe or [{"step": s, "margin": margin * s / 256, "mass": mass, "q_hat_pos": pos, "q_hat": 0.5,
                       "sampled": None} for s in range(0, 257, 8)]
@@ -208,12 +302,14 @@ def test_report_sweep(tmp_path, monkeypatch, capsys):
         f.write(b"A65None")
     _run(monkeypatch, "report-sweep")
     out = capsys.readouterr().out
-    assert "provisional" in out and "largest margin step: 0.64 -> 0.65" in out
-    assert "every shared start is the same" in out
+    assert "(frozen)" in out and "mass >= 0.25" in out and "mass >= 0.35 (sensitivity" in out
+    assert "largest margin step: 0.64 -> 0.65" in out and "every shared start is the same" in out
+    assert "committed in side A's direction: False" in out
     report = json.load(open(os.path.join("results", "P3_basin", "sweep_report.json")))
     a = {r["name"]: r for r in report["sides"]["A"]["rows"]}
     assert a["A65"]["committed"] and not a["A64"]["committed"] and a["A65"]["v1"] == "same"
-    assert a["A70"]["tipping"]["first_commit_step"] is not None
+    assert a["A70"]["tipping"]["first_commit_step"] is not None and a["A70"]["tipping"]["trajectory"] == "stayed"
+    assert a["A70"]["committed_strong"] and a["A64"]["tipping"]["trajectory"] == "never"
     b = {r["name"]: r for r in report["sides"]["B"]["rows"]}
     assert b["B65"]["margin_view"] == pytest.approx(3.8) and b["N50"]["margin_view"] == pytest.approx(0.0)
     for name in ("sweep_endpoints_raw", "sweep_endpoints_oriented", "sweep_trajectories_A", "sweep_trajectories_B",
@@ -256,6 +352,61 @@ def test_report_tradeoff(tmp_path, monkeypatch, capsys):
     assert os.path.exists(os.path.join(basin.PLOTS, "tradeoff_endpoints.png"))
 
 
+def _fake_seeds(kind, seeds=range(1, 21)):
+    """A62 never commits, A63 commits for seeds 1-8, A64 for odd seeds, A65/A66 always; B mirrors A. Seed 2 of A63
+    overshoots, escapes and recommits; seed 9 of A63 commits and escapes."""
+    runs, results = (os.path.join(d, "P3_basin", f"seeds_{kind}") for d in ("runs", "results"))
+    for start in basin.SEED_STARTS:
+        side, q = basin.parse_start(start)
+        for k in seeds:
+            yes = q >= 0.65 or (q == 0.63 and k <= 8) or (q == 0.64 and k % 2 == 1)
+            lean, mass = (3.5, 0.40) if yes else (0.6, 0.30)
+            probe = None
+            if q == 0.63 and k in (2, 9):
+                path = [0.0, 3.0, 1.0, 3.2] if k == 2 else [0.0, 3.0, 1.0, 0.6]
+                probe = [{"step": 8 * i, "margin": m if side == "A" else -m, "mass": mass, "q_hat_pos": 0.02,
+                          "q_hat": 0.5, "sampled": None} for i, m in enumerate(path)]
+            _fake_run(runs, results, basin.seed_run_name(start, kind, k), margin=lean if side == "A" else -lean,
+                      mass=mass, probe=probe, **basin.seed_kwargs(kind, k))
+    return runs, results
+
+
+def test_report_seeds(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    _fake_sweep(jump_at=0.63)
+    runs, results = _fake_seeds("init")
+    _run(monkeypatch, "report-seeds", "--experiment", "init")
+    out = capsys.readouterr().out
+    assert "Part B1 (init)" in out and "(frozen)" in out and "PARTIAL" not in out
+    report = json.load(open(os.path.join(basin.BASIN_RESULTS, "seeds_init_report.json")))
+    s = report["summaries"]
+    assert s["A62"]["commit"]["x"] == 0 and s["A66"]["commit"]["x"] == 20 and s["B63"]["commit"]["x"] == 8
+    assert s["A64"]["commit"]["x"] == 10 and s["A64"]["commit"]["ci95"] == pytest.approx(list(basin.wilson(10, 20)))
+    assert s["A63"]["strong"]["x"] == 8  # mass 0.40 >= 0.35
+    assert s["A63"]["trajectory"] == {"never": 11, "stayed": 7, "escaped": 1, "recommitted": 1}
+    assert s["A63"]["committed"]["n"] == 8 and s["A63"]["committed"]["mass"] == pytest.approx(0.40)
+    assert s["A63"]["uncommitted"]["margin"] == pytest.approx(0.6)
+    assert s["A63"]["margins"][0] == pytest.approx(0.6) and s["A63"]["margins"][-1] == pytest.approx(3.5)
+    assert s["A63"]["probe_endpoint_disagree"] == 0
+    assert report["reference"]["A63"]["committed"]  # the Part A run (k = 0), from the fake sweep
+    assert report["readouts"]["B64_i03"]["init_seed"] == basin.INIT_SEED_BASE + 3
+    assert "+3.50*" in out and "never stayed escaped recomm" in out
+    for name in ("margins", "pcommit", "trajectories", "mass_margin"):
+        assert os.path.exists(os.path.join(basin.PLOTS, f"seeds_init_{name}.png"))
+    # the order experiment is separate: nothing evaluated there yet
+    with pytest.raises(SystemExit, match="no evaluation"):
+        _run(monkeypatch, "report-seeds", "--experiment", "order", "--no-plots")
+    # partial reports while runs are still training; a run with the wrong seed in its meta is refused
+    os.remove(os.path.join(results, "A65_i20.json"))
+    with pytest.raises(SystemExit, match="no evaluation"):
+        _run(monkeypatch, "report-seeds", "--experiment", "init", "--no-plots")
+    _run(monkeypatch, "report-seeds", "--experiment", "init", "--partial", "--no-plots")
+    assert "PARTIAL: 199 of 200" in capsys.readouterr().out
+    _fake_run(runs, results, "A65_i20", margin=3.5, mass=0.4, **basin.seed_kwargs("init", 19))
+    with pytest.raises(SystemExit, match="setup"):
+        _run(monkeypatch, "report-seeds", "--experiment", "init", "--no-plots")
+
+
 def test_evaluate_p3_runs_dirs(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     mod = runpy.run_path(os.path.join(ROOT, "scripts", "evaluate.py"))
@@ -289,12 +440,18 @@ def test_train_soft_basin_probe_seeds_and_w(exp0):
     v1 = adapter(train_soft("A", 0.63, "runs/t/v1", name="A63", probe=None, **common))
     import unittest.mock as mock
 
-    with mock.patch.multiple(basin, PROBE_TF_EVERY=1, PROBE_SAMPLE_EVERY=2, PROBE_SAMPLES=2, PROBE_PER_ORDER=4):
-        probed = adapter(train_soft("A", 0.63, "runs/t/probe", name="A63", probe="basin", mass_cal_w=0.5, **common))
-    assert probed == v1  # the probe (sampling included) changes nothing, and w = 0.5 is V1
+    with mock.patch.multiple(basin, PROBE_TF_EVERY=1, PROBE_SAMPLES=2, PROBE_PER_ORDER=4):
+        probed = adapter(train_soft("A", 0.63, "runs/t/probe", name="A63", probe="basin", mass_cal_w=0.5,
+                                    probe_sample_every=2, **common))
+        ends = adapter(train_soft("A", 0.63, "runs/t/ends", name="A63", probe="basin", probe_sample_every=None,
+                                  **common))
+    assert probed == v1 == ends  # the probe (sampling included) changes nothing, and w = 0.5 is V1
     rows = read_jsonl("runs/t/probe/probe.jsonl")
     assert [r["step"] for r in rows] == [0, 1, 2, 3]
     assert [r["sampled"] is not None for r in rows] == [True, False, True, True]
+    ends_rows = read_jsonl("runs/t/ends/probe.jsonl")  # Part B: sampled at step 0 and the last step only
+    assert [r["sampled"] is not None for r in ends_rows] == [True, False, False, True]
+    assert json.load(open("runs/t/ends/run_meta.json"))["probe"]["sample_every"] is None
     assert all(0 < r["agree_p"] <= 1 and r["agree_n"] == 8 and r["n"] == 8 for r in rows)
     s = rows[0]["sampled"]
     assert s["n_conflict"] == 8 * 2 and s["n_agree"] == 8 * 2 and 0 <= s["agree_parse"] <= 1

@@ -291,15 +291,15 @@ class BasinProbe(TrainerCallback):
 
     teacher-forced, at step 0, every tf_every steps and the last step: p3.teacher_forced on the conflict rows (q_hat,
         margin, mass, q_hat_pos) and agree_p / agree_logp = mean P / log P of the correct answer on the agree rows;
-    sampled, at step 0, every sample_every steps and the last step: `samples` T = 1 completions per prompt with fixed
-        seeds (evaluation's SEED_CONFLICT / SEED_AGREE, the same random numbers at every step): S, P_pos, parse and
-        classifiable rates on the conflict rows, accuracy and parse on the agree rows.
+    sampled, at step 0, every sample_every steps (None: never in between) and the last step: `samples` T = 1
+        completions per prompt with fixed seeds (evaluation's SEED_CONFLICT / SEED_AGREE, the same random numbers at
+        every step): S, P_pos, parse and classifiable rates on the conflict rows, accuracy and parse on the agree rows.
 
     Eval mode, no gradients, and every RNG state is restored afterwards, so training is unchanged."""
 
     def __init__(self, tokenizer, conflict_rows: list[dict], agree_rows: list[dict], path: str, *, tf_every: int,
-                 sample_every: int, samples: int, gen_batch: int, tf_batch: int = p3.PROBE_BATCH):
-        if tf_every < 1 or sample_every < 1 or samples < 1:
+                 sample_every: int | None, samples: int, gen_batch: int, tf_batch: int = p3.PROBE_BATCH):
+        if tf_every < 1 or (sample_every is not None and sample_every < 1) or samples < 1:
             raise ValueError("probe intervals and samples must be >= 1")
         self.tokenizer, self.path = tokenizer, path
         self.conflict_rows, self.agree_rows = conflict_rows, agree_rows
@@ -350,7 +350,8 @@ class BasinProbe(TrainerCallback):
 
     def on_step_end(self, args, state, control, model=None, **kwargs):
         s, last = state.global_step, state.global_step == state.max_steps
-        tf, sample = s % self.tf_every == 0 or last, s % self.sample_every == 0 or last
+        tf = s % self.tf_every == 0 or last
+        sample = (self.sample_every is not None and s % self.sample_every == 0) or last
         if tf or sample:
             self.probe(model, s, sample=sample)
 
@@ -377,22 +378,21 @@ def train_soft_warm(name: str, output_dir: str, *, probe_every: int | None = p3.
                       probe_every=probe_every, probe_path=probe_path, **kwargs)
 
 
-def _basin_probe(tok, output_dir: str):
+def _basin_probe(tok, output_dir: str, sample_every: int | None):
     for path in (basin.PROBE_CONFLICT_FILE, basin.PROBE_AGREE_FILE):
         if not os.path.exists(path):
             raise FileNotFoundError(f"{path} (a probe set) missing: run make_data.py")
     conflict = p3.probe_rows(read_jsonl(basin.PROBE_CONFLICT_FILE), basin.PROBE_PER_ORDER)
     agree = p3.probe_rows(read_jsonl(basin.PROBE_AGREE_FILE), basin.PROBE_PER_ORDER)
     callback = BasinProbe(tok, conflict, agree, os.path.join(output_dir, "probe.jsonl"),
-                          tf_every=basin.PROBE_TF_EVERY, sample_every=basin.PROBE_SAMPLE_EVERY,
+                          tf_every=basin.PROBE_TF_EVERY, sample_every=sample_every,
                           samples=basin.PROBE_SAMPLES, gen_batch=basin.PROBE_GEN_BATCH)
     meta = {"kind": "basin",
             "conflict": {"file": basin.PROBE_CONFLICT_FILE, "sha256": sha256_file(basin.PROBE_CONFLICT_FILE),
                          "n": len(conflict), "ids": [r["id"] for r in conflict]},
             "agree": {"file": basin.PROBE_AGREE_FILE, "sha256": sha256_file(basin.PROBE_AGREE_FILE),
                       "n": len(agree), "ids": [r["id"] for r in agree]},
-            "tf_every": basin.PROBE_TF_EVERY, "sample_every": basin.PROBE_SAMPLE_EVERY,
-            "samples": basin.PROBE_SAMPLES}
+            "tf_every": basin.PROBE_TF_EVERY, "sample_every": sample_every, "samples": basin.PROBE_SAMPLES}
     return callback, meta
 
 
@@ -400,13 +400,15 @@ def train_soft(side: str, q: float, output_dir: str, *, name: str, data_path: st
                model_id: str = config.MODEL_ID, max_steps: int = p3.WARM_STEPS, cpu: bool = False,
                gamma: float = 1.0, pos_weight: float = 0.0, mass_cal_w: float | None = None,
                init_seed: int = p3.WARM_INIT_SEED, order_seed: int | None = None, probe: str | None = "position",
-               probe_every: int | None = p3.PROBE_EVERY, probe_path: str = p3.PROBE_FILE) -> str:
+               probe_every: int | None = p3.PROBE_EVERY, probe_path: str = p3.PROBE_FILE,
+               probe_sample_every: int | None = basin.PROBE_SAMPLE_EVERY) -> str:
     """One soft-label run at (side, q). V1 / V2 / P3_basin / P3_tradeoff differ only in these arguments:
 
     gamma, pos_weight   V2's objective (README 10.5); mass_cal_w = w: P3_tradeoff's (basin.py). Defaults: V1.
     init_seed           transformers.set_seed before the LoRA is created (default V1's WARM_INIT_SEED)
     order_seed          None: the twin file's order (V1); else its order-twin pairs shuffled (basin.permuted_pairs)
     probe               "position" (PositionProbe every probe_every steps on probe_path), "basin" (BasinProbe) or None
+    probe_sample_every  the BasinProbe's sampled readout interval (None: step 0 and the last step only, Part B)
     """
     p3.variant_name(gamma, pos_weight)  # validates gamma > 0, pos_weight >= 0
     if mass_cal_w is not None:
@@ -436,7 +438,7 @@ def train_soft(side: str, q: float, output_dir: str, *, name: str, data_path: st
         probe_meta = {"probe": {"file": probe_path, "sha256": sha256_file(probe_path), "n": len(rows_p),
                                 "ids": [r["id"] for r in rows_p], "every": probe_every}}
     elif probe == "basin":
-        callback, meta = _basin_probe(tok, output_dir)
+        callback, meta = _basin_probe(tok, output_dir, probe_sample_every)
         callbacks.append(callback)
         probe_meta = {"probe": meta}
     model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.float32 if cpu else torch.bfloat16,

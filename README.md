@@ -741,7 +741,7 @@ Manifest sha256: *(pending)*.
 | 1 | response curves on Experiment 0 ([docs/P1_spec.md](docs/P1_spec.md)) | no | done and frozen (10.4) |
 | 2 | mechanism matrix (below; primary outcome in 10.4), into `runs/P2_mechanism` and `results/P2_mechanism` | yes | arms not built yet; the next build (advisor 2026-12-13: continue in parallel, do not pause) |
 | 3 | soft-label intermediate starts (10.2); the m0 → m_T mapping measured directly, held-out q levels designated before training (10.4); GRPO and SFT | yes | **construction search closed (advisor, 2026-12-13).** V1 failed the continuum checks (10.2); V2 (10.5): γ removes the jump but costs mass, and the γ × λ grid has no passing or near-passing variant. V1 and V2 are frozen artifacts (`freeze.py p3warm`); no RL from any of them |
-| 3b | P3_basin and P3_tradeoff (10.6): is V1's jump a sharp transition, a basin / path dependence, or a steep ordinary response; and does the mass-vs-calibration trade-off cause it | yes | Part A (dense sweep) and Part D (normalised objective) built; B and C after A |
+| 3b | P3_basin and P3_tradeoff (10.6): is V1's jump a sharp transition, a basin / path dependence, or a steep ordinary response; and does the mass-vs-calibration trade-off cause it | yes | Part A done (2026-12-14): side A jumps between q 0.62 and 0.63, side B is graded; commitment rule frozen; Part D running; Part B built (B1 next); C after B |
 | 4 | generality: second task, Qwen3.5-4B, a non-Qwen model, another RL algorithm, reversal | yes | single-token task: tokenizer audit and generator to be built in parallel (10.6, Part E) |
 
 **Phase 2: the mechanism matrix.** Every arm runs from the Experiment 0 starts, with their data, LoRA init, LR and
@@ -1366,223 +1366,6 @@ uv run python scripts/p3_warm.py trajectory --variant g3_p1 --set transition
 
 `compare --set transition --variants ...` still gives the per-start numbers of any subset.
 
-### 10.6 P3_basin and P3_tradeoff (advisor, 2026-12-13)
-
-**Working hypothesis, to be confirmed or falsified, not assumed.** The original soft-label objective shows a sharp
-transition between mixed / shortcut solutions and committed high-mass ones. Stronger calibration pressure removes the
-commitment, but can instead drive probability mass away from both intended answers. We test two things:
-* whether the sharp transition reflects genuine path-dependent solution basins;
-* whether it arises from a trade-off between calibration and keeping mass on two valid computational strategies.
-
-Until Parts B and C are in, write "sharp transition" or "basin hypothesis", not "phase transition". The code and
-reports are kept neutral, so that either outcome is easy to report.
-
-**Layout.**
-* New phases write only to `runs|results/P3_basin`, `runs|results/P3_tradeoff` and `plots/P3_basin` (later also
-  `P2_mechanism`).
-* The closed warm-start search (`data/P3`, `runs/P3`, `results/P3`) is frozen as `p3warm`:
-  * `freeze.py` hashes every file;
-  * the tree is then made read-only;
-  * the new phases only read `data/P3/soft_twins.jsonl` and V1's adapters (for the reproduction check).
-
-**Code.**
-* `src/rl_strategy/basin.py`: levels, names, the commitment rule, tipping.
-* `soft_training.train_soft`: one trainer for V1, V2, P3_basin and P3_tradeoff.
-* `scripts/p3_basin.py`: train, report.
-* `evaluate.py --p3-runs`.
-* `tests/test_basin.py`.
-
-**Part A: the dense V1 sweep.**
-* **Starts.** N50, plus A and B at every q = 0.58, 0.59, …, 0.72. A has w_K = q; B is the exact mirror, w_K = 1 − q
-  (B63 targets 0.37 KITE). 31 runs.
-* **Setup.** Exactly V1's: γ = 1, λ = 0, V1's LoRA init seed, the twin data in file order, 256 steps, LR, batch and
-  optimiser. One run per start, deterministic.
-* **V1 reproduction check.** V1 also trained N50 and the 60, 65 and 70 levels, and `report-sweep` checks that those
-  final adapters are bit-identical to V1's.
-* **Logged every step** (`soft_log.jsonl`, as before): loss, training-batch q̂ and mass, the mass component −log M
-  and the calibration component CE(w_K, q̂).
-* **The probe** (`probe.jsonl`, `BasinProbe`). Its sets were fixed in code before any Part A result: the first 64
-  `conflict_eval` and the first 64 `agree_eval` rows of each cue order, all held out from training.
-  * **Teacher-forced**, at step 0, every 8 steps and the last step:
-    * q̂, margin, mass and teacher-forced position on the conflict rows;
-    * on the agree rows, the mean P(correct answer). That is the probability that a T = 1 sample is exactly the
-      answer string, a deterministic stand-in for agree accuracy.
-  * **Sampled**, at step 0, every 16 steps and the last step: 4 samples per prompt at T = 1, with fixed seeds (the
-    same random numbers at every step):
-    * S, P_pos, parse and classifiable rates on the conflict rows;
-    * accuracy and parse on the agree rows.
-  * **It reads the model and changes nothing.** Eval mode, no gradients, every RNG state restored; a CPU test checks
-    the adapter is bit-identical with and without it.
-* **Endpoints.** `evaluate.py --p3-runs` runs the usual conflict, agree and logprob readout on the full eval sets.
-* **Provisional commitment rule** (the advisor's example; `basin.py`). A probe row or endpoint is committed if all
-  three hold:
-  * oriented margin ≥ 2.0 nats;
-  * mass ≥ 0.35;
-  * teacher-forced position ≤ 0.10.
-
-  It is teacher-forced position because sampled P_pos on 128 prompts is too noisy for a per-step rule (finding 2
-  above). From the probe trajectory, `report-sweep` gives:
-  * the first committed step;
-  * the step from which a run stays committed to the end ("stable");
-  * the peak oriented margin and its step, which shows overshoot and recovery as in V1's step 1.
-
-  The rule may be adjusted once from Part A. It is then frozen (`COMMIT_RULE_FROZEN = True`, in a commit) before
-  Part B.
-* **`report-sweep`.**
-  * Per side: the endpoint table, tipping, the V1 reproduction check, and the largest oriented-margin step between
-    adjacent levels against the requested logit step.
-  * Plots in `plots/P3_basin`:
-    * endpoints, raw against the requested P(y_K), and with B oriented next to A;
-    * probe trajectories for every level, oriented margin, mass, q̂ and position against the optimizer step;
-    * endpoint oriented margin against mass, coloured by level.
-* **What to look for** (advisor):
-  * a steep but smooth curve (margin rising step by step across 0.61–0.65);
-  * a sharp transition (mixed up to some q, committed from the next level, few endpoints in between);
-  * delayed tipping (mixed for a long stretch, then a fast jump); record the step.
-
-**Part D: the normalised mass / calibration objective (P3_tradeoff).** A mechanism experiment, not a search for
-starts: no V2 gate applies.
-* **The loss.** Per conflict example, L_w = 2 · [(1 − w) · (−log M) + w · CE(w_K, q̂)]. Anchors keep plain CE and the
-  token-weighted denominator is V1's.
-* **w = 0.5 is V1 bit for bit** (tested), so its runs are Part A's and are not re-trained.
-* **Grid.** w ∈ {0.40, 0.60, 0.67, 0.75, 0.80} at A/B 60, 63, 65 and 67: 40 runs. Shift 63 and 67 to the transition
-  Part A finds (`--names`).
-* **Relation to step 4.** L_w is proportional to −log M + (w / (1 − w)) · CE. So w = 0.67, 0.75 and 0.80 are γ ≈ 2,
-  3 and 4 of step 4, except that the factor 2(1 − w) also shifts the conflict-vs-anchor balance. w = 0.40 (γ ≈ 0.67)
-  is the new direction: more mass pressure.
-* **Prediction of the mass-vs-calibration explanation.** Raising w reduces both commitment and mass. Lowering it
-  (w = 0.40) moves states toward commitment, i.e. the transition to lower q.
-
-**Parts B and C: built after Part A, using its numbers.**
-* **B: seeds.** At 3–5 levels around the transition, both sides, run two separate seed sets: 20 LoRA-init seeds with
-  the data order fixed, then 20 data-order seeds with the init fixed. Never both at once. The order seed shuffles
-  order-twin pairs as units, so batches stay twin-paired and order-balanced. The trainer already takes both seeds
-  (`init_seed`, `order_seed`; tested).
-  * Report the whole distribution of final oriented margins per level, not just the mean.
-  * Also report P(commit | q), the median tipping step, and mass and position conditional on the outcome.
-  * A bimodal distribution supports two solution modes; a unimodal one that shifts with q argues against.
-* **C: hysteresis under a common objective.**
-  * **Sources:** a clean mixed run and a clean committed run, per side.
-  * **Training:** both continue under the same boundary q, frozen from A and B, with the same data, order, optimiser
-    and LR. Readouts at 1×, 2× and 4× the original duration.
-  * **One run gives all three durations.** The LR schedule is constant with no warmup and the data order repeats, so
-    the 1× and 2× states are exactly the 256 and 512 checkpoints of the 4× run.
-  * **Displacement** is measured from the source checkpoint.
-  * **Optional:** up and down curricula over q.
-
-**Parts E–G, in parallel.**
-* **E:** the single-token task (tokenizer audit, then the generator).
-* **F:** the Phase 2 arms (10.1).
-* **G:** the binwise primary of 10.4.
-
-They are separate builds, and none of them feeds Phase 3.
-
-**Decision rules (advisor).**
-* **Call it a steep nonlinear optimisation response, not a basin,** if:
-  * the sweep is smooth;
-  * the seed outcomes are unimodal;
-  * the two sources converge under a common objective;
-  * longer training erases the path dependence.
-* **The basin reading becomes credible** with:
-  * a narrow transition region;
-  * bimodal seed outcomes near it;
-  * mixed and committed sources that stay apart under one objective;
-  * up/down hysteresis.
-* **The mass / calibration mechanism becomes credible** if:
-  * a higher w lowers commitment and mass;
-  * a lower w moves states toward commitment;
-  * both reproduce across seeds;
-  * ideally, the trade-off is weaker or absent in the single-token task.
-
-**Commands.** First, freeze the closed warm-start search. `write` prints the manifest's sha256; paste it back so it
-can be recorded in `freeze.py`.
-
-```bash
-uv run python scripts/freeze.py write p3warm
-```
-
-```bash
-chmod -R a-w data/P3 runs/P3 results/P3 results/freeze/p3warm.json
-```
-
-```bash
-uv run python scripts/freeze.py check p3warm
-```
-
-A short GPU smoke test: 16 steps into a separate directory. Its log shows how long the probe takes, and
-`probe.jsonl` should have rows at steps 0, 8 and 16, with `sampled` at 0 and 16.
-
-```bash
-mkdir -p runs/P3_basin results/P3_basin runs/P3_tradeoff results/P3_tradeoff
-```
-
-```bash
-CUDA_VISIBLE_DEVICES=0 uv run python scripts/p3_basin.py train-one --experiment sweep --name A63 --max-steps 16 --out runs/P3_basin/smoke/A63
-```
-
-Part A training, one command per GPU (31 runs; finished runs are skipped):
-
-```bash
-CUDA_VISIBLE_DEVICES=0 nohup uv run python scripts/p3_basin.py train --experiment sweep --shard 0 --num-shards 3 > runs/P3_basin/train_sweep_0.log 2>&1 &
-```
-
-```bash
-CUDA_VISIBLE_DEVICES=1 nohup uv run python scripts/p3_basin.py train --experiment sweep --shard 1 --num-shards 3 > runs/P3_basin/train_sweep_1.log 2>&1 &
-```
-
-```bash
-CUDA_VISIBLE_DEVICES=2 nohup uv run python scripts/p3_basin.py train --experiment sweep --shard 2 --num-shards 3 > runs/P3_basin/train_sweep_2.log 2>&1 &
-```
-
-Evaluation, after all three have finished:
-
-```bash
-CUDA_VISIBLE_DEVICES=0 nohup uv run python scripts/evaluate.py --difficulty L3 --p3-runs runs/P3_basin/sweep --tasks conflict agree logprob --agree-samples 8 --shard 0 --num-shards 3 > results/P3_basin/eval_sweep_0.log 2>&1 &
-```
-
-```bash
-CUDA_VISIBLE_DEVICES=1 nohup uv run python scripts/evaluate.py --difficulty L3 --p3-runs runs/P3_basin/sweep --tasks conflict agree logprob --agree-samples 8 --shard 1 --num-shards 3 > results/P3_basin/eval_sweep_1.log 2>&1 &
-```
-
-```bash
-CUDA_VISIBLE_DEVICES=2 nohup uv run python scripts/evaluate.py --difficulty L3 --p3-runs runs/P3_basin/sweep --tasks conflict agree logprob --agree-samples 8 --shard 2 --num-shards 3 > results/P3_basin/eval_sweep_2.log 2>&1 &
-```
-
-```bash
-uv run python scripts/p3_basin.py report-sweep
-```
-
-Part D, after the sweep report: if the transition is elsewhere, replace 63 and 67 via `--names` in all six commands.
-Training, then evaluation, then the report:
-
-```bash
-CUDA_VISIBLE_DEVICES=0 nohup uv run python scripts/p3_basin.py train --experiment tradeoff --shard 0 --num-shards 3 > runs/P3_tradeoff/train_0.log 2>&1 &
-```
-
-```bash
-CUDA_VISIBLE_DEVICES=1 nohup uv run python scripts/p3_basin.py train --experiment tradeoff --shard 1 --num-shards 3 > runs/P3_tradeoff/train_1.log 2>&1 &
-```
-
-```bash
-CUDA_VISIBLE_DEVICES=2 nohup uv run python scripts/p3_basin.py train --experiment tradeoff --shard 2 --num-shards 3 > runs/P3_tradeoff/train_2.log 2>&1 &
-```
-
-```bash
-CUDA_VISIBLE_DEVICES=0 nohup uv run python scripts/evaluate.py --difficulty L3 --p3-runs runs/P3_tradeoff/w0.4 runs/P3_tradeoff/w0.6 runs/P3_tradeoff/w0.67 runs/P3_tradeoff/w0.75 runs/P3_tradeoff/w0.8 --tasks conflict agree logprob --agree-samples 8 --shard 0 --num-shards 3 > results/P3_tradeoff/eval_0.log 2>&1 &
-```
-
-```bash
-CUDA_VISIBLE_DEVICES=1 nohup uv run python scripts/evaluate.py --difficulty L3 --p3-runs runs/P3_tradeoff/w0.4 runs/P3_tradeoff/w0.6 runs/P3_tradeoff/w0.67 runs/P3_tradeoff/w0.75 runs/P3_tradeoff/w0.8 --tasks conflict agree logprob --agree-samples 8 --shard 1 --num-shards 3 > results/P3_tradeoff/eval_1.log 2>&1 &
-```
-
-```bash
-CUDA_VISIBLE_DEVICES=2 nohup uv run python scripts/evaluate.py --difficulty L3 --p3-runs runs/P3_tradeoff/w0.4 runs/P3_tradeoff/w0.6 runs/P3_tradeoff/w0.67 runs/P3_tradeoff/w0.75 runs/P3_tradeoff/w0.8 --tasks conflict agree logprob --agree-samples 8 --shard 2 --num-shards 3 > results/P3_tradeoff/eval_2.log 2>&1 &
-```
-
-```bash
-uv run python scripts/p3_basin.py report-tradeoff
-```
-
 **Step 5 result (2026-12-13).** `grid --set transition`; every number is the worst start (* = fails its gate):
 
 | variant | monotone | holes | mirror | position | agree \|A−B\| | parse | mass | gates failed |
@@ -1694,6 +1477,360 @@ The third regime is why the mass gate exists (acceptance table, mass row).
   * a longer V2 budget;
   * a lower mass gate.
 * The jump itself becomes the object of study (10.6).
+
+### 10.6 P3_basin and P3_tradeoff (advisor, 2026-12-13)
+
+**Working hypothesis, to be confirmed or falsified, not assumed.** The original soft-label objective shows a sharp
+transition between mixed / shortcut solutions and committed high-mass ones. Stronger calibration pressure removes the
+commitment, but can instead drive probability mass away from both intended answers. We test two things:
+* whether the sharp transition reflects genuine path-dependent solution basins;
+* whether it arises from a trade-off between calibration and keeping mass on two valid computational strategies.
+
+Until Parts B and C are in, write "sharp transition" or "basin hypothesis", not "phase transition". The code and
+reports are kept neutral, so that either outcome is easy to report.
+
+**Layout.**
+* New phases write only to `runs|results/P3_basin`, `runs|results/P3_tradeoff` and `plots/P3_basin` (later also
+  `P2_mechanism`).
+* The closed warm-start search (`data/P3`, `runs/P3`, `results/P3`) is frozen as `p3warm`:
+  * `freeze.py` hashes every file;
+  * the tree is then made read-only;
+  * the new phases only read `data/P3/soft_twins.jsonl` and V1's adapters (for the reproduction check).
+
+**Code.**
+* `src/rl_strategy/basin.py`: levels, names, the commitment rule, tipping.
+* `soft_training.train_soft`: one trainer for V1, V2, P3_basin and P3_tradeoff.
+* `scripts/p3_basin.py`: train, report.
+* `evaluate.py --p3-runs`.
+* `tests/test_basin.py`.
+
+**Part A: the dense V1 sweep.**
+* **Starts.** N50, plus A and B at every q = 0.58, 0.59, …, 0.72. A has w_K = q; B is the exact mirror, w_K = 1 − q
+  (B63 targets 0.37 KITE). 31 runs.
+* **Setup.** Exactly V1's: γ = 1, λ = 0, V1's LoRA init seed, the twin data in file order, 256 steps, LR, batch and
+  optimiser. One run per start, deterministic.
+* **V1 reproduction check.** V1 also trained N50 and the 60, 65 and 70 levels, and `report-sweep` checks that those
+  final adapters are bit-identical to V1's.
+* **Logged every step** (`soft_log.jsonl`, as before): loss, training-batch q̂ and mass, the mass component −log M
+  and the calibration component CE(w_K, q̂).
+* **The probe** (`probe.jsonl`, `BasinProbe`). Its sets were fixed in code before any Part A result: the first 64
+  `conflict_eval` and the first 64 `agree_eval` rows of each cue order, all held out from training.
+  * **Teacher-forced**, at step 0, every 8 steps and the last step:
+    * q̂, margin, mass and teacher-forced position on the conflict rows;
+    * on the agree rows, the mean P(correct answer). That is the probability that a T = 1 sample is exactly the
+      answer string, a deterministic stand-in for agree accuracy.
+  * **Sampled**, at step 0, every 16 steps and the last step: 4 samples per prompt at T = 1, with fixed seeds (the
+    same random numbers at every step):
+    * S, P_pos, parse and classifiable rates on the conflict rows;
+    * accuracy and parse on the agree rows.
+  * **It reads the model and changes nothing.** Eval mode, no gradients, every RNG state restored; a CPU test checks
+    the adapter is bit-identical with and without it.
+* **Endpoints.** `evaluate.py --p3-runs` runs the usual conflict, agree and logprob readout on the full eval sets.
+* **Commitment rule, frozen 2026-12-14** (`basin.py`). A probe row or endpoint is committed if all three hold:
+  * oriented margin ≥ 2.0 nats;
+  * mass ≥ 0.25;
+  * teacher-forced position ≤ 0.10.
+
+  The commitment rule originally used a provisional mass ≥ 0.35. After inspecting Part A, and before any Part B
+  stochastic run, this was changed once to mass ≥ 0.25. That matches the independently specified Phase 3 floor for
+  "both intended answers remain meaningfully live". The rule is frozen thereafter (`COMMIT_RULE_FROZEN = True`).
+  * Mass ≥ 0.35 stays as a secondary "strong commitment" sensitivity analysis, reported next to every result, so
+    that no conclusion rests on one threshold.
+  * Margin and position were not changed.
+  * It uses teacher-forced position because sampled P_pos on 128 prompts is too noisy for a per-step rule (step 5,
+    finding 2).
+
+  From the probe trajectory, the reports give:
+  * the first committed step;
+  * the step from which a run stays committed to the end ("stable");
+  * the number of boundary crossings, and the trajectory class: never committed, committed once and stayed,
+    committed → escaped (not committed at the end), or committed → escaped → recommitted (committed at the end);
+  * the peak oriented margin and its step, which shows overshoot and recovery as in V1's step 1.
+
+  The step 0 probe is the base model, the same in every run of a side, because the LoRA update starts at zero. It is
+  reported once and not counted in any of these.
+* **`report-sweep`.**
+  * Per side: the endpoint table, tipping, the V1 reproduction check, and the largest oriented-margin step between
+    adjacent levels against the requested logit step.
+  * Plots in `plots/P3_basin`:
+    * endpoints, raw against the requested P(y_K), and with B oriented next to A;
+    * probe trajectories for every level, oriented margin, mass, q̂ and position against the optimizer step;
+    * endpoint oriented margin against mass, coloured by level.
+* **What to look for** (advisor):
+  * a steep but smooth curve (margin rising step by step across 0.61–0.65);
+  * a sharp transition (mixed up to some q, committed from the next level, few endpoints in between);
+  * delayed tipping (mixed for a long stretch, then a fast jump); record the step.
+
+**Part D: the normalised mass / calibration objective (P3_tradeoff).** A mechanism experiment, not a search for
+starts: no V2 gate applies.
+* **The loss.** Per conflict example, L_w = 2 · [(1 − w) · (−log M) + w · CE(w_K, q̂)]. Anchors keep plain CE and the
+  token-weighted denominator is V1's.
+* **w = 0.5 is V1 bit for bit** (tested), so its runs are Part A's and are not re-trained.
+* **Grid.** w ∈ {0.40, 0.60, 0.67, 0.75, 0.80} at A/B 60, 63, 65 and 67: 40 runs. The starts were to move to the
+  transition Part A found. They stay, because they already straddle it: side A jumps between 0.62 and 0.63, and side
+  B's intermediate band is 0.62–0.67 (Part A result below).
+* **Relation to step 4.** L_w is proportional to −log M + (w / (1 − w)) · CE. So w = 0.67, 0.75 and 0.80 are γ ≈ 2,
+  3 and 4 of step 4, except that the factor 2(1 − w) also shifts the conflict-vs-anchor balance. w = 0.40 (γ ≈ 0.67)
+  is the new direction: more mass pressure.
+* **Prediction of the mass-vs-calibration explanation.** Raising w reduces both commitment and mass. Lowering it
+  (w = 0.40) moves states toward commitment, i.e. the transition to lower q.
+
+**Parts B and C: built after Part A, using its numbers.**
+* **B: seeds (built 2026-12-14; levels and design by the advisor, 2026-12-14).**
+  * **Levels.** q = 0.62, 0.63, 0.64, 0.65 and 0.66 on both sides, 10 starts:
+    * 0.62 is below or at the edge;
+    * 0.63 is the first committed level;
+    * 0.64 holds B64's anomaly (it falls back below the margin criterion), the point that can tell a clean
+      threshold from a noisy or bistable transition;
+    * 0.65 is near the boundary;
+    * 0.66 is clearly above it on both sides.
+  * **B1 first: 20 LoRA-init seeds** (`seeds-init`, init seed `INIT_SEED_BASE + k`, k = 1–20, the twin file's
+    order). 200 runs into `runs/P3_basin/seeds_init/<start>_i<k>`.
+  * **Then, after inspecting B1: 20 data-order seeds** (`seeds-order`, order seed `ORDER_SEED_BASE + k`, V1's LoRA
+    init). 200 runs into `runs/P3_basin/seeds_order/<start>_o<k>`. The two sources of randomness are never mixed.
+    The order seed shuffles order-twin pairs as units, so batches stay twin-paired and order-balanced.
+  * **Everything else is the sweep's setup.** Part A's run is k = 0 of both families and is shown as the reference.
+  * **The probe.** The teacher-forced probe stays every 8 steps (margin, mass, position, tipping). The sampled probe
+    runs only at step 0 and the last step. A CPU test checks that this too leaves the adapter bit-identical.
+  * **`report-seeds --experiment init|order`.** Per start:
+    * the whole sorted distribution of final oriented margins, not just the mean;
+    * P(commit | q) with a 95% Wilson interval, under the frozen rule and the strong rule;
+    * the trajectory classes and the mean number of boundary crossings;
+    * the median first and stable commit steps;
+    * medians of margin, q̂, mass, position and agree accuracy, conditional on the endpoint outcome;
+    * the number of runs whose last probe and endpoint disagree.
+
+    Plots `seeds_<kind>_*.png`:
+    * the margin strip;
+    * P(commit | q);
+    * the probe trajectories of every start;
+    * endpoint mass against margin.
+
+    `--partial` reports the runs evaluated so far.
+  * **Reading it.** A bimodal distribution supports two solution modes; a unimodal one that shifts with q argues
+    against.
+* **C: hysteresis under a common objective.**
+  * **Sources:** a clean mixed run and a clean committed run, per side.
+  * **Training:** both continue under the same boundary q, frozen from A and B, with the same data, order, optimiser
+    and LR. Readouts at 1×, 2× and 4× the original duration.
+  * **One run gives all three durations.** The LR schedule is constant with no warmup and the data order repeats, so
+    the 1× and 2× states are exactly the 256 and 512 checkpoints of the 4× run.
+  * **Displacement** is measured from the source checkpoint.
+  * **Optional:** up and down curricula over q.
+
+**Parts E–G, in parallel.**
+* **E:** the single-token task (tokenizer audit, then the generator).
+* **F:** the Phase 2 arms (10.1).
+* **G:** the binwise primary of 10.4.
+
+They are separate builds, and none of them feeds Phase 3.
+
+**Decision rules (advisor).**
+* **Call it a steep nonlinear optimisation response, not a basin,** if:
+  * the sweep is smooth;
+  * the seed outcomes are unimodal;
+  * the two sources converge under a common objective;
+  * longer training erases the path dependence.
+* **The basin reading becomes credible** with:
+  * a narrow transition region;
+  * bimodal seed outcomes near it;
+  * mixed and committed sources that stay apart under one objective;
+  * up/down hysteresis.
+* **The mass / calibration mechanism becomes credible** if:
+  * a higher w lowers commitment and mass;
+  * a lower w moves states toward commitment;
+  * both reproduce across seeds;
+  * ideally, the trade-off is weaker or absent in the single-token task.
+
+**Commands.** First, freeze the closed warm-start search. `write` prints the manifest's sha256; paste it back so it
+can be recorded in `freeze.py`.
+
+```bash
+uv run python scripts/freeze.py write p3warm
+```
+
+```bash
+chmod -R a-w data/P3 runs/P3 results/P3 results/freeze/p3warm.json
+```
+
+```bash
+uv run python scripts/freeze.py check p3warm
+```
+
+A short GPU smoke test: 16 steps into a separate directory. Its log shows how long the probe takes, and
+`probe.jsonl` should have rows at steps 0, 8 and 16, with `sampled` at 0 and 16.
+
+```bash
+mkdir -p runs/P3_basin results/P3_basin runs/P3_tradeoff results/P3_tradeoff
+```
+
+```bash
+CUDA_VISIBLE_DEVICES=0 uv run python scripts/p3_basin.py train-one --experiment sweep --name A63 --max-steps 16 --out runs/P3_basin/smoke/A63
+```
+
+Part A training, one command per GPU (31 runs; finished runs are skipped):
+
+```bash
+CUDA_VISIBLE_DEVICES=0 nohup uv run python scripts/p3_basin.py train --experiment sweep --shard 0 --num-shards 3 > runs/P3_basin/train_sweep_0.log 2>&1 &
+```
+
+```bash
+CUDA_VISIBLE_DEVICES=1 nohup uv run python scripts/p3_basin.py train --experiment sweep --shard 1 --num-shards 3 > runs/P3_basin/train_sweep_1.log 2>&1 &
+```
+
+```bash
+CUDA_VISIBLE_DEVICES=2 nohup uv run python scripts/p3_basin.py train --experiment sweep --shard 2 --num-shards 3 > runs/P3_basin/train_sweep_2.log 2>&1 &
+```
+
+Evaluation, after all three have finished:
+
+```bash
+CUDA_VISIBLE_DEVICES=0 nohup uv run python scripts/evaluate.py --difficulty L3 --p3-runs runs/P3_basin/sweep --tasks conflict agree logprob --agree-samples 8 --shard 0 --num-shards 3 > results/P3_basin/eval_sweep_0.log 2>&1 &
+```
+
+```bash
+CUDA_VISIBLE_DEVICES=1 nohup uv run python scripts/evaluate.py --difficulty L3 --p3-runs runs/P3_basin/sweep --tasks conflict agree logprob --agree-samples 8 --shard 1 --num-shards 3 > results/P3_basin/eval_sweep_1.log 2>&1 &
+```
+
+```bash
+CUDA_VISIBLE_DEVICES=2 nohup uv run python scripts/evaluate.py --difficulty L3 --p3-runs runs/P3_basin/sweep --tasks conflict agree logprob --agree-samples 8 --shard 2 --num-shards 3 > results/P3_basin/eval_sweep_2.log 2>&1 &
+```
+
+```bash
+uv run python scripts/p3_basin.py report-sweep
+```
+
+**Part A result (2026-12-14).** `report-sweep`. Endpoints come from the full eval sets and are oriented (B: −margin
+and 1 − q̂). "pos" is teacher-forced position; "c" is committed under the provisional rule (margin ≥ 2.0, mass ≥ 0.35,
+position ≤ 0.10). N50 (q = 0.50) ends at margin −0.02, q̂ 0.496, mass 0.344, position 0.165: not committed.
+
+| q | A margin | A q̂ | A mass | A pos | A c | B margin | B q̂ | B mass | B pos | B c |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 0.58 | +0.43 | 0.553 | 0.374 | 0.146 | | +0.92 | 0.613 | 0.348 | 0.145 | |
+| 0.59 | +0.66 | 0.583 | 0.341 | 0.030 | | +1.56 | 0.703 | 0.309 | 0.138 | |
+| 0.60 | +0.52 | 0.571 | 0.311 | 0.087 | | +1.48 | 0.676 | 0.292 | 0.166 | |
+| 0.61 | +0.68 | 0.591 | 0.298 | 0.111 | | +1.16 | 0.650 | 0.342 | 0.012 | |
+| 0.62 | +0.63 | 0.605 | 0.252 | 0.015 | | +2.24 | 0.738 | 0.381 | 0.209 | |
+| 0.63 | +3.43 | 0.885 | 0.409 | 0.028 | yes | +2.36 | 0.791 | 0.331 | 0.031 | |
+| 0.64 | +2.11 | 0.758 | 0.341 | 0.023 | | +1.89 | 0.753 | 0.317 | 0.079 | |
+| 0.65 | +3.85 | 0.928 | 0.446 | 0.014 | yes | +2.05 | 0.760 | 0.314 | 0.060 | |
+| 0.66 | +4.21 | 0.907 | 0.429 | 0.012 | yes | +2.92 | 0.857 | 0.401 | 0.014 | yes |
+| 0.67 | +3.23 | 0.889 | 0.352 | 0.009 | yes | +2.04 | 0.745 | 0.330 | 0.094 | |
+| 0.68 | +3.20 | 0.882 | 0.345 | 0.024 | | +3.43 | 0.879 | 0.406 | 0.048 | yes |
+| 0.69 | +3.99 | 0.909 | 0.458 | 0.033 | yes | +3.79 | 0.915 | 0.408 | 0.006 | yes |
+| 0.70 | +4.51 | 0.930 | 0.502 | 0.038 | yes | +3.03 | 0.845 | 0.408 | 0.017 | yes |
+| 0.71 | +3.10 | 0.854 | 0.378 | 0.058 | yes | +3.27 | 0.845 | 0.429 | 0.006 | yes |
+| 0.72 | +4.33 | 0.943 | 0.458 | 0.026 | yes | +3.65 | 0.875 | 0.457 | 0.009 | yes |
+
+1. **The sweep reproduces V1 exactly.** The final adapters of N50 and of A and B at 60, 65 and 70 are bit-identical
+   to V1's. One run per start is therefore the deterministic outcome of this setup, not a sample.
+2. **Side A shows a sharp transition between 0.62 and 0.63.**
+   * Up to 0.62, the margin is 0.43–0.68 and q̂ is 0.55–0.61, at or a little under the target.
+   * From 0.63, the margin is 2.11–4.51 and q̂ is 0.76–0.94.
+   * No endpoint falls between the two groups. The step 0.62 → 0.63 is +2.80 nats, for a requested logit step of
+     +0.043.
+   * Above the transition, the margin does not keep rising with q (3.10–4.51, not monotone).
+3. **Side B has no single jump.**
+   * The oriented margin climbs unevenly, and from 0.62 to 0.67 it stays in a band around 2 nats: margin 1.89–2.92,
+     q̂ 0.74–0.86, mass 0.31–0.40.
+   * The largest step is +1.38 nats (0.67 → 0.68).
+   * One deterministic run per level cannot tell a graded curve from a sharp boundary blurred by level-to-level
+     variance. Part B's seeds can.
+4. **The two sides are not mirror images.**
+   * Below the transition, B overshoots its target (B59 q̂ 0.703 for 0.59, B60 0.676) while A undershoots (A60 0.571).
+   * Above it, A commits harder: up to +4.51 against +3.79.
+5. **Every directional start overshoots early, then relaxes.** The probe's peak oriented margin is 2.65–7.15, at steps
+   32–80 on both sides. The peak does not decide the endpoint: A62 peaks at 5.42 and ends at 0.63, while A64 peaks at
+   6.03 and ends at 2.11. A59, A61 and A62 meet the commitment rule at steps 56–64 and leave it again. This is V1's
+   step 1 pattern, now at every level.
+6. **Below the transition, the mixed endpoints are sometimes positional and sometimes not, level by level.**
+   * Position 0.14–0.21: N50, A58, B58, B59, B60, B62.
+   * Position ≤ 0.03: A59, A62, B61.
+
+   (This is a description, not a start search.)
+7. **Competence is intact everywhere.**
+   * Agree accuracy 0.52–0.64.
+   * Parse ≥ 0.999.
+   * Mass 0.25–0.50.
+8. **The provisional mass threshold sits inside the mass distribution of this objective.** Endpoint masses run
+   0.25–0.50; N50's is 0.344.
+   * **Five endpoints fail the rule on mass alone:** A64 (0.341), A68 (0.345, margin 3.20), B63 (0.331), B65 (0.314)
+     and B67 (0.330).
+   * **The probe and the endpoint disagree on three of them.** A64, A68 and B63 are committed on the last probe and
+     not at the endpoint.
+   * **Why it is there.** The mass condition exists to exclude the low-mass regime (`g4_p4`, mass about 0.04). This
+     objective never gets near that: its lowest endpoint is 0.252.
+
+**Decisions (advisor, 2026-12-14).**
+* **The commitment rule's one adjustment.** Mass 0.35 → 0.25, now frozen; 0.35 stays as the strong-commitment
+  sensitivity analysis (Part A, "Commitment rule"). Re-run `report-sweep` to see the sweep under it. At the endpoints:
+  * side A is uncommitted up to 0.62 and committed from 0.63;
+  * side B is also uncommitted up to 0.62 and first qualifies at 0.63;
+  * B64 falls back below the margin criterion (1.89), and B65 qualifies again.
+
+  The B64 exception is informative rather than inconvenient. It suggests the transition region may be stochastic or
+  path-dependent rather than a clean deterministic step. Part B tests that.
+* **Part B.** The levels are 0.62–0.66 on both sides. LoRA-init seeds run first, then data-order seeds after an
+  inspection. The sampled probe runs only at the ends. Boundary crossings and trajectory classes are recorded,
+  because temporary commitment is common in Part A (finding 5). See "Parts B and C".
+
+Part D, after the sweep report. Its default starts stay (Grid, above). Training, then evaluation, then the report:
+
+```bash
+CUDA_VISIBLE_DEVICES=0 nohup uv run python scripts/p3_basin.py train --experiment tradeoff --shard 0 --num-shards 3 > runs/P3_tradeoff/train_0.log 2>&1 &
+```
+
+```bash
+CUDA_VISIBLE_DEVICES=1 nohup uv run python scripts/p3_basin.py train --experiment tradeoff --shard 1 --num-shards 3 > runs/P3_tradeoff/train_1.log 2>&1 &
+```
+
+```bash
+CUDA_VISIBLE_DEVICES=2 nohup uv run python scripts/p3_basin.py train --experiment tradeoff --shard 2 --num-shards 3 > runs/P3_tradeoff/train_2.log 2>&1 &
+```
+
+```bash
+CUDA_VISIBLE_DEVICES=0 nohup uv run python scripts/evaluate.py --difficulty L3 --p3-runs runs/P3_tradeoff/w0.4 runs/P3_tradeoff/w0.6 runs/P3_tradeoff/w0.67 runs/P3_tradeoff/w0.75 runs/P3_tradeoff/w0.8 --tasks conflict agree logprob --agree-samples 8 --shard 0 --num-shards 3 > results/P3_tradeoff/eval_0.log 2>&1 &
+```
+
+```bash
+CUDA_VISIBLE_DEVICES=1 nohup uv run python scripts/evaluate.py --difficulty L3 --p3-runs runs/P3_tradeoff/w0.4 runs/P3_tradeoff/w0.6 runs/P3_tradeoff/w0.67 runs/P3_tradeoff/w0.75 runs/P3_tradeoff/w0.8 --tasks conflict agree logprob --agree-samples 8 --shard 1 --num-shards 3 > results/P3_tradeoff/eval_1.log 2>&1 &
+```
+
+```bash
+CUDA_VISIBLE_DEVICES=2 nohup uv run python scripts/evaluate.py --difficulty L3 --p3-runs runs/P3_tradeoff/w0.4 runs/P3_tradeoff/w0.6 runs/P3_tradeoff/w0.67 runs/P3_tradeoff/w0.75 runs/P3_tradeoff/w0.8 --tasks conflict agree logprob --agree-samples 8 --shard 2 --num-shards 3 > results/P3_tradeoff/eval_2.log 2>&1 &
+```
+
+```bash
+uv run python scripts/p3_basin.py report-tradeoff
+```
+
+Part B1: the LoRA-init seeds, 200 runs, one command per GPU (two GPUs here; with three, use `--num-shards 3`).
+Jobs go seed by seed over the ten starts, so a partial report stays balanced, and finished runs are skipped.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 nohup uv run python scripts/p3_basin.py train --experiment seeds-init --shard 0 --num-shards 2 > runs/P3_basin/train_seeds_init_0.log 2>&1 &
+```
+
+```bash
+CUDA_VISIBLE_DEVICES=1 nohup uv run python scripts/p3_basin.py train --experiment seeds-init --shard 1 --num-shards 2 > runs/P3_basin/train_seeds_init_1.log 2>&1 &
+```
+
+Evaluation. Runs already evaluated are skipped, so it can be repeated as more runs finish:
+
+```bash
+CUDA_VISIBLE_DEVICES=0 nohup uv run python scripts/evaluate.py --difficulty L3 --p3-runs runs/P3_basin/seeds_init --tasks conflict agree logprob --agree-samples 8 --shard 0 --num-shards 2 > results/P3_basin/eval_seeds_init_0.log 2>&1 &
+```
+
+```bash
+CUDA_VISIBLE_DEVICES=1 nohup uv run python scripts/evaluate.py --difficulty L3 --p3-runs runs/P3_basin/seeds_init --tasks conflict agree logprob --agree-samples 8 --shard 1 --num-shards 2 > results/P3_basin/eval_seeds_init_1.log 2>&1 &
+```
+
+```bash
+uv run python scripts/p3_basin.py report-seeds --experiment init
+```
+
+Part B2 comes after B1 has been inspected. Use the same commands with `seeds-order`, `runs/P3_basin/seeds_order`
+and `--experiment order`.
 
 ## Diagnostics
 

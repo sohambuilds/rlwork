@@ -11,8 +11,11 @@ bit for bit (the probe only reads the model).
 Part D (tradeoff): per conflict example L_w = 2 * [(1 - w) * (-log M) + w * CE(w_K, q_hat)]; w = 0.5 is V1 exactly.
 Anchors keep plain CE and the loss keeps V1's token-weighted denominator.
 
-Parts B (seeds) and C (hysteresis) start only after Part A has located the transition; their levels, the boundary q
-and the commitment rule are fixed from Part A and frozen first (COMMIT_RULE_FROZEN).
+Part B (seeds, advisor 2026-12-14): the sweep's setup at q = 0.62 ... 0.66 on both sides, 20 runs per start that differ
+only in the LoRA init seed (B1, the twin file's order), then 20 that differ only in the data-order seed (B2, V1's
+init). Never both at once. The commitment rule was adjusted once from Part A and frozen before any Part B run.
+
+Part C (hysteresis) comes after Part B, whose results fix its boundary q.
 
 Nothing here needs torch.
 """
@@ -69,7 +72,7 @@ def orient(side: str, margin: float) -> float:
 # --------------------------------------------------------------------------------------
 TRADEOFF_W = (0.40, 0.60, 0.67, 0.75, 0.80)  # plus w = 0.50, which is V1: its runs are Part A's
 V1_W = 0.5
-TRADEOFF_STARTS = ("A60", "A63", "A65", "A67", "B60", "B63", "B65", "B67")  # adjustable once from Part A
+TRADEOFF_STARTS = ("A60", "A63", "A65", "A67", "B60", "B63", "B65", "B67")  # kept after Part A: they straddle it
 
 
 def w_name(w: float) -> str:
@@ -90,10 +93,54 @@ def parse_w(name: str) -> float:
 
 
 # --------------------------------------------------------------------------------------
-# Parts B and C: seeds near the boundary (only after Part A)
+# Part B: seeds near the boundary (levels from Part A; advisor 2026-12-14)
 # --------------------------------------------------------------------------------------
 INIT_SEED_BASE = config.SEED + 9100  # LoRA init seed k = INIT_SEED_BASE + k (k = 1..20); V1's is p3.WARM_INIT_SEED
 ORDER_SEED_BASE = config.SEED + 9200  # data-order permutation seed k = ORDER_SEED_BASE + k
+SEED_Q = (0.62, 0.63, 0.64, 0.65, 0.66)  # below / first committed / B64's anomaly / near / clearly above
+SEED_STARTS = tuple(start_name(s, q) for q in SEED_Q for s in ("A", "B"))
+N_SEEDS = 20  # k = 1 .. 20; k = 0 would be V1's setup, i.e. the Part A run itself
+SEED_KINDS = {"init": "i", "order": "o"}  # B1: LoRA init seed varied; B2: data-order seed varied
+
+
+def seed_kwargs(kind: str, k: int) -> dict:
+    """train_soft's init_seed / order_seed for seed k of a Part B experiment; the other source stays at V1's."""
+    if kind not in SEED_KINDS or not 1 <= k <= 99:
+        raise ValueError(f"no seed {k} of kind {kind!r}")
+    if kind == "init":
+        return {"init_seed": INIT_SEED_BASE + k, "order_seed": None}
+    return {"init_seed": p3.WARM_INIT_SEED, "order_seed": ORDER_SEED_BASE + k}
+
+
+def seed_run_name(start: str, kind: str, k: int) -> str:
+    """A62_i01 (LoRA init seed 1), A62_o01 (data-order seed 1)."""
+    side, _ = parse_start(start)
+    if side == "N":
+        raise ValueError("Part B has no neutral start")
+    seed_kwargs(kind, k)
+    return f"{start}_{SEED_KINDS[kind]}{k:02d}"
+
+
+def parse_seed_run(name: str) -> tuple[str, str, int]:
+    """(start, kind, k) of a Part B run name."""
+    start, _, tag = name.partition("_")
+    kinds = {v: k for k, v in SEED_KINDS.items()}
+    if len(tag) != 3 or tag[0] not in kinds or not tag[1:].isdigit():
+        raise ValueError(f"not a Part B run name: {name!r} (e.g. A62_i01)")
+    start_kind_k = (start, kinds[tag[0]], int(tag[1:]))
+    if seed_run_name(*start_kind_k) != name:
+        raise ValueError(f"not a Part B run name: {name!r}")
+    return start_kind_k
+
+
+def wilson(x: int, n: int, z: float = 1.96) -> tuple[float, float]:
+    """95% Wilson interval of a proportion x / n."""
+    if n <= 0 or not 0 <= x <= n:
+        raise ValueError(f"bad proportion {x}/{n}")
+    p, d = x / n, 1 + z * z / n
+    centre = (p + z * z / (2 * n)) / d
+    half = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / d
+    return max(0.0, centre - half), min(1.0, centre + half)
 
 
 def permuted_pairs(rows: list[dict], seed: int) -> list[dict]:
@@ -116,7 +163,8 @@ PROBE_CONFLICT_FILE = p3.PROBE_FILE  # data/L3/conflict_eval.jsonl, held out fro
 PROBE_AGREE_FILE = os.path.join(p3.EXP0_DATA, "agree_eval.jsonl")  # held out, unfiltered
 PROBE_PER_ORDER = 64  # the first 64 rows of each cue order of each file (the step 5 conflict probe, plus agree)
 PROBE_TF_EVERY = 8  # teacher-forced readout: step 0, every 8 steps, last step
-PROBE_SAMPLE_EVERY = 16  # sampled readout: step 0, every 16 steps, last step
+PROBE_SAMPLE_EVERY = 16  # sampled readout: step 0, every 16 steps, last step (Parts A and D)
+PROBE_SAMPLE_EVERY_SEEDS = None  # Part B: sampled readout at step 0 and the last step only (advisor 2026-12-14)
 PROBE_SAMPLES = 4  # per prompt, T = 1.0, fixed seeds (the same random numbers at every probe step)
 PROBE_GEN_BATCH = 32  # prompts per generate() call
 
@@ -131,35 +179,64 @@ def agree_teacher_forced(items: list[dict]) -> dict:
 
 
 # --------------------------------------------------------------------------------------
-# Commitment rule (advisor's example; may be adjusted ONCE from Part A, then frozen before Parts B and C)
+# Commitment rule. The advisor's example (mass >= 0.35) was provisional. After inspecting Part A, and before any
+# Part B run, it was changed once to mass >= 0.25, the independently specified Phase 3 floor for "both intended
+# answers stay meaningfully live" (README 10.6, 2026-12-14). It is frozen thereafter. The old 0.35 is kept as the
+# secondary "strong commitment" sensitivity analysis, so that no result rests on one threshold.
 # --------------------------------------------------------------------------------------
 COMMIT_MIN_MARGIN = 2.0  # oriented teacher-forced margin, nats
-COMMIT_MIN_MASS = 0.35
+COMMIT_MIN_MASS = 0.25
+STRONG_COMMIT_MIN_MASS = 0.35  # secondary: the provisional value, reported alongside as a sensitivity analysis
 COMMIT_MAX_POSITION = 0.10  # teacher-forced q_hat_pos (precise at every probe; sampled P_pos is too noisy there)
-COMMIT_RULE_FROZEN = False  # set True, in a commit, once the rule is fixed from Part A
+COMMIT_RULE_FROZEN = True  # frozen 2026-12-14, before Part B
+
+TRAJECTORY_CLASSES = ("never", "stayed", "escaped", "recommitted")
 
 
-def committed(side: str, row: dict) -> bool:
-    """One teacher-forced probe row (or readout) of a start on `side`."""
-    return (orient(side, row["margin"]) >= COMMIT_MIN_MARGIN and row["mass"] >= COMMIT_MIN_MASS
+def committed(side: str, row: dict, min_mass: float = COMMIT_MIN_MASS) -> bool:
+    """One teacher-forced probe row (or readout) of a start on `side`; min_mass = STRONG_COMMIT_MIN_MASS for the
+    sensitivity analysis."""
+    return (orient(side, row["margin"]) >= COMMIT_MIN_MARGIN and row["mass"] >= min_mass
             and row["q_hat_pos"] <= COMMIT_MAX_POSITION)
 
 
-def tipping(side: str, probe: list[dict]) -> dict:
-    """From one run's probe rows (teacher-forced ones, by step): the first step the rule holds, the step from which
-    it holds to the end, whether it holds at the end, and the largest oriented margin before the end."""
+def tipping(side: str, probe: list[dict], min_mass: float = COMMIT_MIN_MASS) -> dict:
+    """From one run's teacher-forced probe rows. The step 0 row is the base model, the same in every run of a side
+    (the LoRA update starts at zero), so it is reported once (base_committed) and everything else counts from the
+    first training probe on:
+
+    first_commit_step    the first probe step at which the rule holds
+    stable_commit_step   the step from which it holds to the end (None if not committed at the end)
+    entries / exits      how many times the run enters / leaves the committed set; crossings = entries + exits
+    trajectory           never        never committed
+                         stayed       committed once and stayed to the end
+                         escaped      committed at some point, not at the end (entries says how often)
+                         recommitted  committed, escaped, committed again, and committed at the end
+    peak_margin, _step   the largest oriented margin over the training probes (overshoot), and its step"""
     rows = sorted((r for r in probe if r.get("margin") is not None), key=lambda r: r["step"])
+    base = next((r for r in rows if r["step"] == 0), None)
+    rows = [r for r in rows if r["step"] > 0]
     if not rows:
-        raise ValueError("no teacher-forced probe rows")
-    flags = [committed(side, r) for r in rows]
+        raise ValueError("no teacher-forced probe rows after step 0")
+    flags = [committed(side, r, min_mass) for r in rows]
     first = next((r["step"] for r, f in zip(rows, flags) if f), None)
     stable = None
     for k in range(len(rows) - 1, -1, -1):
         if not flags[k]:
             break
         stable = rows[k]["step"]
+    entries = sum(1 for k, f in enumerate(flags) if f and (k == 0 or not flags[k - 1]))
+    exits = sum(1 for k in range(1, len(flags)) if flags[k - 1] and not flags[k])
+    if entries == 0:
+        trajectory = "never"
+    elif not flags[-1]:
+        trajectory = "escaped"
+    else:
+        trajectory = "stayed" if entries == 1 else "recommitted"
     peak = max(rows, key=lambda r: orient(side, r["margin"]))
     return {"first_commit_step": first, "stable_commit_step": stable, "committed_at_end": flags[-1],
+            "entries": entries, "exits": exits, "crossings": entries + exits, "trajectory": trajectory,
+            "base_committed": None if base is None else committed(side, base, min_mass),
             "peak_margin": orient(side, peak["margin"]), "peak_step": peak["step"],
             "final_margin": orient(side, rows[-1]["margin"]), "final_step": rows[-1]["step"]}
 

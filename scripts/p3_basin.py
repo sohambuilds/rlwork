@@ -1,18 +1,27 @@
-"""P3_basin Part A and P3_tradeoff Part D (README 10.6; src/rl_strategy/basin.py). Run from the repo root.
+"""P3_basin Parts A and B, P3_tradeoff Part D (README 10.6; src/rl_strategy/basin.py). Run from the repo root.
 
     train           every job of a shard, each in its own process on the visible GPU (logs to <runs dir>/<name>.log;
                     finished runs are skipped):
-                      --experiment sweep      Part A: N50 and A/B at q = 0.58 ... 0.72, the V1 objective and setup,
-                                              into runs/P3_basin/sweep/<name>
-                      --experiment tradeoff   Part D: --w (default 0.4 0.6 0.67 0.75 0.8) x --names (default
-                                              A60 A63 A65 A67 B60 B63 B65 B67), into runs/P3_tradeoff/w<w>/<name>;
-                                              w = 0.5 is V1, so its runs are the sweep's
+                      --experiment sweep        Part A: N50 and A/B at q = 0.58 ... 0.72, the V1 objective and setup,
+                                                into runs/P3_basin/sweep/<name>
+                      --experiment tradeoff     Part D: --w (default 0.4 0.6 0.67 0.75 0.8) x --names (default
+                                                A60 A63 A65 A67 B60 B63 B65 B67), into runs/P3_tradeoff/w<w>/<name>;
+                                                w = 0.5 is V1, so its runs are the sweep's
+                      --experiment seeds-init   Part B1: --names (default A/B 62 ... 66) x --seeds (default 1 ... 20),
+                                                the sweep's setup with LoRA init seed k, data in file order, into
+                                                runs/P3_basin/seeds_init/<start>_i<k>
+                      --experiment seeds-order  Part B2: the same with data-order seed k and V1's LoRA init, into
+                                                runs/P3_basin/seeds_order/<start>_o<k>
     train-one       one run (what `train` launches); with --max-steps, a smoke test into --out
-    report-sweep    Part A: endpoint table per side, the largest margin step, tipping steps under the provisional
-                    commitment rule, V1 reproduction, plots in plots/P3_basin; writes
+    report-sweep    Part A: endpoint table per side, the largest margin step, tipping and boundary crossings under the
+                    frozen commitment rule (and the strong one), V1 reproduction, plots in plots/P3_basin; writes
                     results/P3_basin/sweep_report.json; CPU
     report-tradeoff Part D: oriented margin / mass / q_hat / position / agree by w and start, and plots; writes
                     results/P3_tradeoff/tradeoff_report.json; CPU
+    report-seeds    Part B: per start, the distribution of final oriented margins, P(commit | q) with 95% Wilson
+                    intervals (frozen and strong rule), trajectory classes and crossings, tipping steps, and mass /
+                    position / agree conditional on the outcome; plots; writes
+                    results/P3_basin/seeds_<kind>_report.json; --partial reports whatever is evaluated so far; CPU
 
     CUDA_VISIBLE_DEVICES=0 uv run python scripts/p3_basin.py train --experiment sweep --shard 0 --num-shards 3
     uv run python scripts/evaluate.py --difficulty L3 --p3-runs runs/P3_basin/sweep --tasks conflict agree logprob \
@@ -22,6 +31,8 @@
 
 import argparse
 import os
+import random
+import statistics
 import subprocess
 import sys
 
@@ -40,6 +51,23 @@ def tradeoff_dirs(w: float) -> tuple[str, str]:
     return os.path.join(basin.TRADEOFF_RUNS, basin.w_name(w)), os.path.join(basin.TRADEOFF_RESULTS, basin.w_name(w))
 
 
+def seeds_dirs(kind: str) -> tuple[str, str]:
+    """(runs, results) of Part B1 (kind 'init') or B2 ('order')."""
+    if kind not in basin.SEED_KINDS:
+        raise ValueError(f"no seed kind {kind!r}")
+    return os.path.join(basin.BASIN_RUNS, f"seeds_{kind}"), os.path.join(basin.BASIN_RESULTS, f"seeds_{kind}")
+
+
+def setup(w: float | None = None, init_seed: int = p3.WARM_INIT_SEED, order_seed: int | None = None) -> dict:
+    """The run_meta values an experiment's run must have: V1's setup, except for w (Part D) or one seed (Part B)."""
+    return {"gamma": 1.0, "pos_weight": 0.0, "mass_cal_w": w, "init_seed": init_seed, "order_seed": order_seed,
+            "max_steps": p3.WARM_STEPS}
+
+
+def seed_kind(experiment: str) -> str | None:
+    return experiment[len("seeds-"):] if experiment.startswith("seeds-") else None
+
+
 def finished(runs: str, name: str) -> bool:
     return os.path.exists(os.path.join(runs, name, "final", "adapter_model.safetensors"))
 
@@ -47,12 +75,39 @@ def finished(runs: str, name: str) -> bool:
 # --------------------------------------------------------------------------------------
 # Training
 # --------------------------------------------------------------------------------------
+def seed_starts(names, parser) -> list[str]:
+    names = names or list(basin.SEED_STARTS)
+    for n in names:
+        side, q = basin.parse_start(n)
+        if side == "N" or q not in basin.SWEEP_Q:
+            parser.error(f"{n}: Part B starts are A/B at sweep levels (their k = 0 run is the sweep's)")
+    return names
+
+
+def seed_list(seeds, parser) -> list[int]:
+    seeds = seeds or list(range(1, basin.N_SEEDS + 1))
+    if any(not 1 <= k <= 99 for k in seeds) or len(set(seeds)) != len(seeds):
+        parser.error("--seeds are distinct integers in 1 .. 99 (k = 0 is V1's setup: the sweep's run)")
+    return seeds
+
+
 def jobs_of(args, parser) -> list[tuple[str, str, list[str]]]:
     """(tag, runs dir, train-one argv) of every job, before sharding."""
+    kind = seed_kind(args.experiment)
+    if args.seeds and kind is None:
+        parser.error("--seeds belongs to --experiment seeds-init / seeds-order")
     if args.experiment == "sweep":
         if args.w or args.names:
             parser.error("--w and --names belong to --experiment tradeoff (the sweep is fixed)")
         return [(f"sweep/{n}", SWEEP_RUNS, ["--experiment", "sweep", "--name", n]) for n in basin.sweep_starts()]
+    if kind is not None:
+        if args.w:
+            parser.error("--w belongs to --experiment tradeoff")
+        runs = seeds_dirs(kind)[0]
+        names, seeds = seed_starts(args.names, parser), seed_list(args.seeds, parser)
+        # seed by seed, so that every start gets its first seeds early and a partial report is balanced
+        return [(f"seeds_{kind}/{r}", runs, ["--experiment", args.experiment, "--name", r])
+                for k in seeds for r in (basin.seed_run_name(n, kind, k) for n in names)]
     ws = args.w or list(basin.TRADEOFF_W)
     if basin.V1_W in ws:
         parser.error("w = 0.5 is V1: its runs are Part A's sweep (runs/P3_basin/sweep); leave it out")
@@ -100,16 +155,33 @@ def cmd_train(args, parser):
 
 
 def cmd_train_one(args, parser):
-    side, q = basin.parse_start(args.name)
-    if args.experiment == "sweep":
+    kind = seed_kind(args.experiment)
+    seed = {}
+    sample_every = basin.PROBE_SAMPLE_EVERY
+    if kind is not None:
+        try:
+            start, name_kind, k = basin.parse_seed_run(args.name)
+        except ValueError as e:
+            parser.error(str(e))
+        if name_kind != kind:
+            parser.error(f"{args.name} is a seeds-{name_kind} run, not seeds-{kind}")
         if args.w is not None:
             parser.error("--w belongs to --experiment tradeoff")
-        runs, w = SWEEP_RUNS, None
+        seed_starts([start], parser)
+        runs, w, seed = seeds_dirs(kind)[0], None, basin.seed_kwargs(kind, k)
+        sample_every = basin.PROBE_SAMPLE_EVERY_SEEDS
     else:
-        if args.w is None or len(args.w) != 1 or args.w[0] == basin.V1_W:
-            parser.error("--experiment tradeoff trains one --w other than 0.5")
-        w = args.w[0]
-        runs = tradeoff_dirs(w)[0]
+        start = args.name
+        if args.experiment == "sweep":
+            if args.w is not None:
+                parser.error("--w belongs to --experiment tradeoff")
+            runs, w = SWEEP_RUNS, None
+        else:
+            if args.w is None or len(args.w) != 1 or args.w[0] == basin.V1_W:
+                parser.error("--experiment tradeoff trains one --w other than 0.5")
+            w = args.w[0]
+            runs = tradeoff_dirs(w)[0]
+    side, q = basin.parse_start(start)
     out = os.path.join(runs, args.name)
     if args.max_steps is not None:
         if args.out is None or os.path.normpath(args.out) == os.path.normpath(out):
@@ -120,16 +192,16 @@ def cmd_train_one(args, parser):
     from rl_strategy.soft_training import train_soft
 
     print("saved", train_soft(side, q, out, name=args.name, mass_cal_w=w, probe="basin",
-                              max_steps=args.max_steps or p3.WARM_STEPS))
+                              probe_sample_every=sample_every, max_steps=args.max_steps or p3.WARM_STEPS, **seed))
 
 
 # --------------------------------------------------------------------------------------
 # Reports (CPU)
 # --------------------------------------------------------------------------------------
-def load_run(runs: str, results: str, name: str, w: float | None) -> dict | None:
-    """Readout, probe rows and tipping of one finished, evaluated run; None if it has no evaluation yet. Refuses
-    stale evaluations and runs whose recorded setup is not the experiment's."""
-    side, q = basin.parse_start(name)
+def load_run(runs: str, results: str, name: str, expect: dict, start: str | None = None) -> dict | None:
+    """Readout, probe rows and tipping of one finished, evaluated run (start: its start, if the name is not one);
+    None if it has no evaluation yet. Refuses stale evaluations and runs whose recorded setup is not `expect`."""
+    side, q = basin.parse_start(start or name)
     path = os.path.join(results, f"{name}.json")
     if not os.path.exists(path):
         return None
@@ -139,35 +211,37 @@ def load_run(runs: str, results: str, name: str, w: float | None) -> dict | None
             or summary.get("adapter_sha256") != sha256_file(os.path.join(want, "adapter_model.safetensors")):
         raise SystemExit(f"{path} is not an evaluation of the current {want}: re-run evaluate.py --p3-runs {runs}")
     meta = read_json(os.path.join(runs, name, "run_meta.json"))
-    expect = {"gamma": 1.0, "pos_weight": 0.0, "mass_cal_w": w, "init_seed": p3.WARM_INIT_SEED,
-              "order_seed": None, "max_steps": p3.WARM_STEPS}
     wrong = {k: meta.get(k) for k, v in expect.items() if meta.get(k) != v}
     if wrong:
         raise SystemExit(f"{runs}/{name} was not trained with this experiment's setup: {wrong} (expected {expect})")
     probe_path = os.path.join(runs, name, "probe.jsonl")
     probe = read_jsonl(probe_path) if os.path.exists(probe_path) else []
     row = p3.readout(summary, read_jsonl(os.path.join(results, f"{name}.records.jsonl")))
-    row.update(name=name, side=side, q=q, target=p3.kite_weight(side, q),
+    row.update(name=name, start=start or name, side=side, q=q, target=p3.kite_weight(side, q),
                oriented_margin=basin.orient(side, row["margin"]),
                oriented_q_hat=row["q_hat"] if side != "B" else 1.0 - row["q_hat"],
-               committed=basin.committed(side, row), commit=(meta.get("git") or {}).get("commit"),
-               adapter_sha256=summary["adapter_sha256"])
+               committed=basin.committed(side, row),
+               committed_strong=basin.committed(side, row, basin.STRONG_COMMIT_MIN_MASS),
+               init_seed=meta.get("init_seed"), order_seed=meta.get("order_seed"),
+               commit=(meta.get("git") or {}).get("commit"), adapter_sha256=summary["adapter_sha256"])
     row["tipping"] = basin.tipping(side, probe) if probe else None
+    row["tipping_strong"] = basin.tipping(side, probe, basin.STRONG_COMMIT_MIN_MASS) if probe else None
     return {"readout": row, "probe": probe}
 
 
-def load_all(pairs, w):
-    """pairs: [(runs, results, name)] -> {name: run}; exits listing the runs still to evaluate."""
+def load_all(items, partial: bool = False):
+    """items: [(runs, results, name, expect, start)] -> ({name: run}, [missing]); unless partial, exits listing the
+    runs still to evaluate."""
     out, missing = {}, []
-    for runs, results, name in pairs:
-        run = load_run(runs, results, name, w)
+    for runs, results, name, expect, start in items:
+        run = load_run(runs, results, name, expect, start)
         if run is None:
             missing.append(f"{runs}/{name}")
         else:
             out[name] = run
-    if missing:
+    if missing and not partial:
         raise SystemExit(f"no evaluation for {missing}: train them, then run evaluate.py --p3-runs <their dir>")
-    return out
+    return out, missing
 
 
 def f(x, spec="{:.3f}"):
@@ -175,9 +249,17 @@ def f(x, spec="{:.3f}"):
 
 
 def rule_text() -> str:
-    state = "FROZEN" if basin.COMMIT_RULE_FROZEN else "provisional (may be adjusted once from Part A, then frozen)"
+    state = "frozen" if basin.COMMIT_RULE_FROZEN else "provisional (may be adjusted once from Part A, then frozen)"
     return (f"committed = oriented margin >= {basin.COMMIT_MIN_MARGIN} and mass >= {basin.COMMIT_MIN_MASS} and "
-            f"teacher-forced position <= {basin.COMMIT_MAX_POSITION}; {state}")
+            f"teacher-forced position <= {basin.COMMIT_MAX_POSITION} ({state}); strong = the same with mass >= "
+            f"{basin.STRONG_COMMIT_MIN_MASS} (sensitivity analysis)")
+
+
+def traj_text(t: dict | None) -> str:
+    """'stayed', 'escaped x3', ...: the trajectory class and, when not 0 or 1, the number of crossings."""
+    if not t:
+        return "-"
+    return t["trajectory"] + (f" x{t['crossings']}" if t["crossings"] > 1 else "")
 
 
 def v1_reproduction(name: str, sha: str) -> str:
@@ -188,16 +270,18 @@ def v1_reproduction(name: str, sha: str) -> str:
 
 
 def cmd_report_sweep(args, parser):
-    runs = load_all([(SWEEP_RUNS, SWEEP_RESULTS, n) for n in basin.sweep_starts()], None)
+    runs, _ = load_all([(SWEEP_RUNS, SWEEP_RESULTS, n, setup(), None) for n in basin.sweep_starts()])
     neutral = runs[basin.start_name("N", p3.NEUTRAL_Q)]["readout"]
     print(rule_text())
     print("margin and q_hat oriented (B: -margin, 1 - q_hat); pos_tf = teacher-forced position; P_pos sampled; "
-          "tip = first / stable committed probe step; peak = largest oriented probe margin (step)")
+          "commit / strong at the endpoint; tip = first / stable committed probe step and traj = the probe "
+          "trajectory (frozen rule; x<n> = boundary crossings); peak = largest oriented probe margin (step)")
     report = {"created": now_iso(), "git": git_state(), "rule": rule_text(), "sides": {}}
     for side in ("A", "B"):
         names = [basin.start_name(side, q) for q in basin.SWEEP_Q]
         print(f"\nside {side}" + (" (w_K = q)" if side == "A" else " (w_K = 1 - q)"))
-        print("q     margin  q_hat  mass   pos_tf  P_pos  agree  parse  commit  tip first/stable  peak          V1")
+        print("q     margin  q_hat  mass   pos_tf  P_pos  agree  parse  commit strong  tip first/stable  "
+              "traj            peak          V1")
         rows = []
         for n in [neutral["name"], *names]:
             r = runs[n]["readout"]
@@ -207,13 +291,18 @@ def cmd_report_sweep(args, parser):
             parse = min(r["conflict_parse"] or 0.0, r["agree_parse"] or 0.0)
             v1 = v1_reproduction(n, r["adapter_sha256"])
             print(f"{r['q']:.2f}  {margin:+6.2f}  {q_hat:.3f}  {r['mass']:.3f}  {r['q_hat_pos']:.3f}   "
-                  f"{f(r['P_pos'])}  {f(r['agree_accuracy'])}  {parse:.3f}  {'yes' if r['committed'] else 'no ':<6}  "
+                  f"{f(r['P_pos'])}  {f(r['agree_accuracy'])}  {parse:.3f}  {'yes' if r['committed'] else 'no':<6} "
+                  f"{'yes' if r['committed_strong'] else 'no':<6}  "
                   f"{str(t.get('first_commit_step', '-')):>5} / {str(t.get('stable_commit_step', '-')):<5}    "
+                  f"{traj_text(r['tipping']):<15} "
                   f"{t.get('peak_margin', float('nan')):+5.2f} ({t.get('peak_step', '-')})  {v1}")
             rows.append({**r, "side_view": side, "margin_view": margin, "q_hat_view": q_hat, "v1": v1})
         jump = basin.largest_jump([r["q"] for r in rows], [r["margin_view"] for r in rows])
         print(f"largest margin step: {jump['from']:.2f} -> {jump['to']:.2f}, {jump['margin_step']:+.2f} nats "
               f"(requested logit step {jump['requested_logit_step']:+.3f})")
+        base = {(r["tipping"] or {}).get("base_committed") for r in rows if r["side"] == side}
+        print(f"base model (the step 0 probe, not counted above) committed in side {side}'s direction: "
+              f"{'/'.join(str(b) for b in sorted(base, key=str))}")
         report["sides"][side] = {"rows": rows, "largest_jump": jump}
     report["probe"] = {n: run["probe"] for n, run in runs.items()}
     different = [r["name"] for s in report["sides"].values() for r in s["rows"] if r["v1"] == "DIFFERENT"]
@@ -233,7 +322,8 @@ def cmd_report_tradeoff(args, parser):
     table = {}
     for w in ws:
         runs, results = tradeoff_dirs(w)
-        table[w] = load_all([(runs, results, n) for n in names], None if w == basin.V1_W else w)
+        expect = setup(None if w == basin.V1_W else w)
+        table[w] = load_all([(runs, results, n, expect, None) for n in names])[0]
     print("P3_tradeoff: L_w = 2 [(1 - w)(-log M) + w CE(w_K, q_hat)]; w = 0.5 is V1 (the Part A sweep runs). "
           "Cells: oriented margin / mass")
     print("start " + "".join(f"{basin.w_name(w):>14}" for w in ws))
@@ -246,9 +336,11 @@ def cmd_report_tradeoff(args, parser):
                  for w in ws]
         print(f"{n:<6}" + "".join(f"{c:>14}" for c in cells))
     print("\n" + rule_text())
-    print("committed at the end (yes / no)")
+    print("committed at the end, frozen rule / strong rule")
     for n in names:
-        print(f"{n:<6}" + "".join(f"{'yes' if table[w][n]['readout']['committed'] else 'no':>14}" for w in ws))
+        cells = ["/".join("yes" if table[w][n]["readout"][k] else "no" for k in ("committed", "committed_strong"))
+                 for w in ws]
+        print(f"{n:<6}" + "".join(f"{c:>14}" for c in cells))
     report = {"created": now_iso(), "git": git_state(), "ws": ws, "names": names, "rule": rule_text(),
               "readouts": {basin.w_name(w): {n: table[w][n]["readout"] for n in names} for w in ws},
               "probe": {basin.w_name(w): {n: table[w][n]["probe"] for n in names} for w in ws}}
@@ -257,6 +349,106 @@ def cmd_report_tradeoff(args, parser):
     print(f"wrote {out}")
     if not args.no_plots:
         for path in plot_tradeoff(report):
+            print(f"wrote {path}")
+
+
+def _median(xs):
+    xs = [x for x in xs if x is not None]
+    return statistics.median(xs) if xs else None
+
+
+def seed_summary(rows: list[dict]) -> dict:
+    """One start's Part B runs (readout rows, with tipping) -> its distribution summary. P(commit) and the margins
+    are endpoint values; trajectories, crossings and tipping steps come from the probe."""
+    n = len(rows)
+    if not n:
+        raise ValueError("no runs")
+    out = {"n": n}
+    for key, flag in (("commit", "committed"), ("strong", "committed_strong")):
+        x = sum(1 for r in rows if r[flag])
+        out[key] = {"x": x, "p": x / n, "ci95": list(basin.wilson(x, n))}
+    out["margins"] = sorted(r["oriented_margin"] for r in rows)
+    tips = [r["tipping"] for r in rows if r["tipping"]]
+    out["trajectory"] = {c: sum(1 for t in tips if t["trajectory"] == c) for c in basin.TRAJECTORY_CLASSES}
+    out["crossings_mean"] = statistics.mean(t["crossings"] for t in tips) if tips else None
+    out["first_commit_median"] = _median([t["first_commit_step"] for t in tips])
+    out["stable_commit_median"] = _median([t["stable_commit_step"] for t in tips])
+    out["peak_margin_median"] = _median([t["peak_margin"] for t in tips])
+    out["probe_endpoint_disagree"] = sum(1 for r in rows if r["tipping"]
+                                         and r["tipping"]["committed_at_end"] != r["committed"])
+    for label, flag in (("committed", True), ("uncommitted", False)):
+        g = [r for r in rows if r["committed"] == flag]
+        out[label] = {"n": len(g), "margin": _median([r["oriented_margin"] for r in g]),
+                      "q_hat": _median([r["oriented_q_hat"] for r in g]), "mass": _median([r["mass"] for r in g]),
+                      "position": _median([r["q_hat_pos"] for r in g]),
+                      "agree": _median([r["agree_accuracy"] for r in g])}
+    return out
+
+
+def cmd_report_seeds(args, parser):
+    kind = args.experiment
+    runs_dir, results_dir = seeds_dirs(kind)
+    names = sorted(seed_starts(args.names, parser), key=basin.parse_start)  # side A by level, then side B
+    seeds = seed_list(args.seeds, parser)
+    items = [(runs_dir, results_dir, basin.seed_run_name(n, kind, k), setup(**basin.seed_kwargs(kind, k)), n)
+             for n in names for k in seeds]
+    runs, missing = load_all(items, partial=args.partial)
+    if not runs:
+        raise SystemExit(f"nothing evaluated yet in {results_dir}")
+    reference = {n: load_run(SWEEP_RUNS, SWEEP_RESULTS, n, setup()) for n in names}  # k = 0: the Part A run
+    what = ("LoRA init seed k (INIT_SEED_BASE + k), the twin file's order" if kind == "init" else
+            "data-order seed k (ORDER_SEED_BASE + k, twin pairs shuffled as units), V1's LoRA init")
+    print(f"Part B{'1' if kind == 'init' else '2'} ({kind}): {what}; seeds {min(seeds)} .. {max(seeds)}; "
+          f"everything else is the sweep's setup")
+    print(rule_text())
+    print("commit / strong, the margins and the outcome split are endpoint values (full eval sets); traj, cross, "
+          "first / stable are the probe's (every 8 steps); disagree = runs whose last probe and endpoint differ "
+          "(frozen rule); Part A = the sweep's deterministic run (k = 0)")
+    if missing:
+        print(f"PARTIAL: {len(runs)} of {len(items)} runs evaluated ({len(missing)} missing)")
+    summaries = {}
+    print("\nstart   n  commit  95% CI      strong  margin min / median / max  never stayed escaped recomm  "
+          "cross  first stable  disagree  Part A")
+    for n in names:
+        rows = [runs[r]["readout"] for r in (basin.seed_run_name(n, kind, k) for k in seeds) if r in runs]
+        if not rows:
+            print(f"{n:<6}  0")
+            continue
+        s = summaries[n] = seed_summary(rows)
+        ref = reference[n]["readout"] if reference[n] else None
+        tr = s["trajectory"]
+        print(f"{n:<6} {s['n']:>2}  {s['commit']['x']:>2}/{s['n']:<3} {s['commit']['ci95'][0]:.2f}-"
+              f"{s['commit']['ci95'][1]:.2f}   {s['strong']['x']:>2}/{s['n']:<3}  "
+              f"{s['margins'][0]:+6.2f} / {_median(s['margins']):+6.2f} / {s['margins'][-1]:+6.2f}     "
+              f"{tr['never']:>5} {tr['stayed']:>6} {tr['escaped']:>7} {tr['recommitted']:>6}  "
+              f"{f(s['crossings_mean'], '{:.1f}'):>5}  {f(s['first_commit_median'], '{:.0f}'):>5} "
+              f"{f(s['stable_commit_median'], '{:.0f}'):>6}  {s['probe_endpoint_disagree']:>8}  "
+              + (f"{ref['oriented_margin']:+.2f} {'yes' if ref['committed'] else 'no'} {traj_text(ref['tipping'])}"
+                 if ref else "-"))
+    print("\nfinal oriented margins, sorted (* = committed at the endpoint)")
+    for n, s in summaries.items():
+        flags = sorted(((runs[r]["readout"]["oriented_margin"], runs[r]["readout"]["committed"])
+                        for r in (basin.seed_run_name(n, kind, k) for k in seeds) if r in runs))
+        print(f"{n:<6} " + " ".join(f"{m:+.2f}{'*' if c else ' '}" for m, c in flags))
+    print("\nby endpoint outcome (medians): n, oriented margin, oriented q_hat, mass, position, agree")
+    print("start   committed                                  uncommitted")
+    for n, s in summaries.items():
+        cells = []
+        for label in ("committed", "uncommitted"):
+            g = s[label]
+            cells.append(f"{g['n']:>2} " + (f"{g['margin']:+5.2f} {g['q_hat']:.3f} {g['mass']:.3f} "
+                                             f"{g['position']:.3f} {f(g['agree'])}" if g["n"] else " " * 29))
+        print(f"{n:<6}  " + "   |   ".join(cells))
+    report = {"created": now_iso(), "git": git_state(), "kind": kind, "seeds": seeds, "names": names,
+              "rule": rule_text(), "missing": missing, "summaries": summaries,
+              "reference": {n: (r["readout"] if r else None) for n, r in reference.items()},
+              "readouts": {r: run["readout"] for r, run in runs.items()},
+              "probe": {r: run["probe"] for r, run in runs.items()}}
+    out = os.path.join(basin.BASIN_RESULTS, f"seeds_{kind}_report.json")
+    write_json(out, report)
+    print(f"wrote {out}")
+    if not args.no_plots:
+        for path in plot_seeds(report):
             print(f"wrote {path}")
 
 
@@ -396,18 +588,112 @@ def plot_tradeoff(report: dict) -> list[str]:
     return [path]
 
 
+def plot_seeds(report: dict) -> list[str]:
+    plt = _plt()
+    os.makedirs(basin.PLOTS, exist_ok=True)
+    kind, paths = report["kind"], []
+    readouts = list(report["readouts"].values())
+    levels = sorted({r["q"] for r in readouts})
+    sides = [s for s in ("A", "B") if any(r["side"] == s for r in readouts)]
+    ref = {n: r for n, r in report["reference"].items() if r}
+    jitter = random.Random(0)
+    # 1. every endpoint's oriented margin against q, one panel per side; the Part A run (k = 0) as a black cross
+    fig, axes = plt.subplots(1, len(sides), figsize=(5.2 * len(sides), 4.0), constrained_layout=True, squeeze=False)
+    for ax, side in zip(axes[0], sides):
+        for r in (r for r in readouts if r["side"] == side):
+            ax.scatter(r["q"] + jitter.uniform(-0.0025, 0.0025), r["oriented_margin"], s=16,
+                       color=SIDE_COLOR[side] if r["committed"] else "#bbbbbb", edgecolor="white", linewidth=0.4)
+        for r in (r for r in ref.values() if r["side"] == side):
+            ax.scatter(r["q"], r["oriented_margin"], marker="x", s=40, color="black", zorder=3)
+        ax.axhline(basin.COMMIT_MIN_MARGIN, color="#999999", lw=0.8, ls="--")
+        ax.set_xticks(levels)
+        ax.set_xlabel("level q")
+        ax.set_ylabel("final oriented margin (nats)")
+        ax.set_title(f"side {side}: coloured = committed, x = Part A run", fontsize=10)
+        ax.grid(alpha=0.25)
+    path = os.path.join(basin.PLOTS, f"seeds_{kind}_margins.png")
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+    paths.append(path)
+    # 2. P(commit | q) with 95% Wilson intervals, frozen rule (solid) and strong rule (dashed)
+    fig, ax = plt.subplots(figsize=(5.6, 4.0), constrained_layout=True)
+    for side in sides:
+        for key, ls, label in (("commit", "-", "frozen rule"), ("strong", "--", "strong rule")):
+            pts = sorted((basin.parse_start(n)[1], s[key]) for n, s in report["summaries"].items()
+                         if basin.parse_start(n)[0] == side)
+            xs = [q + (0.001 if side == "B" else -0.001) for q, _ in pts]
+            ys = [c["p"] for _, c in pts]
+            err = [[y - c["ci95"][0] for y, (_, c) in zip(ys, pts)], [c["ci95"][1] - y for y, (_, c) in zip(ys, pts)]]
+            ax.errorbar(xs, ys, yerr=err, marker="o", ms=4, lw=1.4, ls=ls, capsize=2, color=SIDE_COLOR[side],
+                        label=f"{side}, {label}")
+    ax.set_xticks(levels)
+    ax.set_ylim(-0.05, 1.05)
+    ax.set_xlabel("level q")
+    ax.set_ylabel("P(commit at the endpoint)")
+    ax.grid(alpha=0.25)
+    ax.legend(fontsize=7, frameon=False)
+    path = os.path.join(basin.PLOTS, f"seeds_{kind}_pcommit.png")
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+    paths.append(path)
+    # 3. probe trajectories of the oriented margin, one panel per start; grey = uncommitted at the endpoint
+    fig, axes = plt.subplots(len(sides), len(levels), figsize=(3.4 * len(levels), 2.9 * len(sides)),
+                             constrained_layout=True, squeeze=False, sharey=True)
+    for i, side in enumerate(sides):
+        for j, q in enumerate(levels):
+            ax = axes[i][j]
+            for name, r in report["readouts"].items():
+                if r["side"] != side or r["q"] != q:
+                    continue
+                probe = sorted(report["probe"][name], key=lambda p: p["step"])
+                ax.plot([p["step"] for p in probe], [basin.orient(side, p["margin"]) for p in probe], lw=0.8,
+                        alpha=0.8, color=SIDE_COLOR[side] if r["committed"] else "#aaaaaa")
+            ax.axhline(basin.COMMIT_MIN_MARGIN, color="#999999", lw=0.8, ls="--")
+            ax.set_title(basin.start_name(side, q), fontsize=10)
+            ax.grid(alpha=0.25)
+            if i == len(sides) - 1:
+                ax.set_xlabel("optimizer step")
+            if j == 0:
+                ax.set_ylabel("oriented margin")
+    path = os.path.join(basin.PLOTS, f"seeds_{kind}_trajectories.png")
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+    paths.append(path)
+    # 4. endpoint mass against oriented margin, coloured by level: are there two clusters?
+    fig, ax = plt.subplots(figsize=(5.6, 4.4), constrained_layout=True)
+    for side in sides:
+        for r in (r for r in readouts if r["side"] == side):
+            ax.scatter(r["mass"], r["oriented_margin"], s=16, marker="o" if side == "A" else "^",
+                       color=_shade(side, levels.index(r["q"]) / max(1, len(levels) - 1)), edgecolor="white",
+                       linewidth=0.4)
+    ax.axhline(basin.COMMIT_MIN_MARGIN, color="#999999", lw=0.8, ls="--")
+    ax.axvline(basin.COMMIT_MIN_MASS, color="#999999", lw=0.8, ls="--")
+    ax.axvline(basin.STRONG_COMMIT_MIN_MASS, color="#cccccc", lw=0.8, ls=":")
+    ax.set_xlabel("mass P_K + P_L")
+    ax.set_ylabel("final oriented margin (nats)")
+    ax.set_title("A circles, B triangles; darker = higher q", fontsize=10)
+    ax.grid(alpha=0.25)
+    path = os.path.join(basin.PLOTS, f"seeds_{kind}_mass_margin.png")
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+    paths.append(path)
+    return paths
+
+
 def main():
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="cmd", required=True)
+    experiments = ["sweep", "tradeoff", "seeds-init", "seeds-order"]
     t = sub.add_parser("train")
-    t.add_argument("--experiment", choices=["sweep", "tradeoff"], required=True)
+    t.add_argument("--experiment", choices=experiments, required=True)
     t.add_argument("--w", type=float, nargs="+", help="tradeoff: calibration weights (not 0.5)")
-    t.add_argument("--names", nargs="+", help="tradeoff: starts at sweep levels")
+    t.add_argument("--names", nargs="+", help="tradeoff / seeds: starts at sweep levels")
+    t.add_argument("--seeds", type=int, nargs="+", help="seeds-*: seed numbers k (default 1 .. 20)")
     t.add_argument("--shard", type=int, required=True)
     t.add_argument("--num-shards", type=int, default=1)
     o = sub.add_parser("train-one")
-    o.add_argument("--experiment", choices=["sweep", "tradeoff"], required=True)
-    o.add_argument("--name", required=True)
+    o.add_argument("--experiment", choices=experiments, required=True)
+    o.add_argument("--name", required=True, help="a start (sweep, tradeoff) or a Part B run, e.g. A62_i01")
     o.add_argument("--w", type=float, nargs="+")
     o.add_argument("--max-steps", type=int, help="smoke tests only, with --out")
     o.add_argument("--out")
@@ -417,6 +703,12 @@ def main():
     d.add_argument("--w", type=float, nargs="+", help="besides 0.5 (default: all of Part D's)")
     d.add_argument("--names", nargs="+")
     d.add_argument("--no-plots", action="store_true")
+    b = sub.add_parser("report-seeds")
+    b.add_argument("--experiment", choices=list(basin.SEED_KINDS), required=True, help="init (B1) or order (B2)")
+    b.add_argument("--names", nargs="+")
+    b.add_argument("--seeds", type=int, nargs="+")
+    b.add_argument("--partial", action="store_true", help="report the runs evaluated so far")
+    b.add_argument("--no-plots", action="store_true")
     args = parser.parse_args()
     if args.cmd == "train":
         cmd_train(args, t)
@@ -424,8 +716,10 @@ def main():
         cmd_train_one(args, o)
     elif args.cmd == "report-sweep":
         cmd_report_sweep(args, r)
-    else:
+    elif args.cmd == "report-tradeoff":
         cmd_report_tradeoff(args, d)
+    else:
+        cmd_report_seeds(args, b)
 
 
 if __name__ == "__main__":
