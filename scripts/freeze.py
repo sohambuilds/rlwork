@@ -2,6 +2,7 @@
 
     uv run python scripts/freeze.py write exp0     # -> results/freeze/exp0.json, prints the manifest's sha256
     uv run python scripts/freeze.py check exp0     # re-hashes everything: changed, missing or new files FAIL
+    uv run python scripts/freeze.py write p3warm   # the closed warm-start search: data/P3, runs/P3, results/P3
 
 The manifest lives outside the frozen roots (results/freeze/), so it can be written before they are made read-only.
 Its own sha256 is committed in FROZEN_MANIFEST_SHA256 below once it exists, and `check` then also verifies the
@@ -17,10 +18,13 @@ from rl_strategy.provenance import git_state, now_iso, read_json, sha256_file, w
 # Experiment 0 = the L3 pilot: main runs (db605e6), rollout seeds (e18a586), analyses (871a638). README section 10.
 FREEZES = {
     "exp0": ("data/L3", "data/calibration", "runs/L3", "results/L3", "plots/L3"),
+    # the closed Phase 3 warm-start construction search (README 10.5 / 10.6): V1, V2 gamma-only, the gamma x lambda grid
+    "p3warm": ("data/P3", "runs/P3", "results/P3"),
 }
 # sha256 of results/freeze/<name>.json, recorded here (committed) after `write` ran on the server
 FROZEN_MANIFEST_SHA256 = {
     "exp0": None,
+    "p3warm": None,
 }
 
 

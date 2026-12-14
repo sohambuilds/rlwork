@@ -1,0 +1,316 @@
+"""P3_basin Part A and P3_tradeoff Part D (README 10.6): names and levels, the order permutation, the normalised
+mass / calibration objective, tipping, the scripts, and the trainer with the basin probe on a tiny Qwen3."""
+
+import json
+import math
+import os
+import runpy
+import sys
+
+import pytest
+
+from rl_strategy import basin, p3
+from rl_strategy.data import build_experiment, read_jsonl, write_experiment, write_jsonl
+from rl_strategy.provenance import sha256_file, write_json
+
+ROOT = os.path.join(os.path.dirname(__file__), "..")
+TINY = "trl-internal-testing/tiny-Qwen3ForCausalLM"
+
+
+@pytest.fixture
+def exp0(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    exp = build_experiment("L3", n_pool=10)
+    write_experiment(exp, "data")
+    return exp
+
+
+def test_names_and_levels():
+    starts = basin.sweep_starts()
+    assert len(starts) == 31 and starts[:3] == ["N50", "A58", "B58"] and starts[-1] == "B72"
+    assert basin.SWEEP_Q == tuple(x / 100 for x in range(58, 73))
+    assert basin.parse_start("B63") == ("B", 0.63) and p3.kite_weight("B", 0.63) == pytest.approx(0.37)
+    assert basin.parse_start("N50") == ("N", 0.5)
+    for bad in ("N63", "A50", "A5", "A630", "C63", "Ax3"):
+        with pytest.raises(ValueError):
+            basin.parse_start(bad)
+    assert basin.orient("A", 1.5) == 1.5 and basin.orient("B", 1.5) == -1.5 and basin.orient("N", -0.2) == 0.2
+    assert basin.w_name(0.67) == "w0.67" and basin.parse_w("w0.4") == 0.4
+    for bad in (0.0, 1.0, -0.1):
+        with pytest.raises(ValueError):
+            basin.w_name(bad)
+    with pytest.raises(ValueError):
+        basin.parse_w("x0.4")
+
+
+def test_permuted_pairs_keeps_twins_and_balance(exp0):
+    rows = p3.write_twins()
+    a, b = basin.permuted_pairs(rows, 1), basin.permuted_pairs(rows, 2)
+    assert a == basin.permuted_pairs(rows, 1) and a != b and a != rows
+    assert sorted(r["id"] for r in a) == sorted(r["id"] for r in rows)
+    for k in range(0, len(a), 2):
+        assert a[k]["source_id"] == a[k + 1]["source_id"] and a[k]["order"] != a[k + 1]["order"]
+    for k in range(0, len(a), p3.WARM_BATCH):
+        assert sum(r["order"] == "KL" for r in a[k:k + p3.WARM_BATCH]) * 2 == p3.WARM_BATCH
+    with pytest.raises(ValueError, match="order twins"):
+        basin.permuted_pairs(rows[1:-1], 1)
+
+
+def _batch():
+    import torch
+
+    return {"seq_lp": torch.tensor([-1.0, -2.5, -1.8, -1.2, -0.4, -0.6], dtype=torch.float32),
+            "n_tok": torch.tensor([9, 9, 9, 9, 8, 8]), "weight": torch.tensor([0.7, 0.3, 0.7, 0.3, 1.0, 1.0]),
+            "role": torch.tensor([1, 2, 1, 2, 0, 0]), "example": torch.tensor([0, 0, 1, 1, 2, 3]),
+            "pair": torch.tensor([0, 0, 0, 0, 1, 1])}
+
+
+def _manual_w(b, w):
+    lp, wt, n = b["seq_lp"].tolist(), b["weight"].tolist(), b["n_tok"].tolist()
+    num = 0.0
+    for k in (0, 2):
+        mass = math.exp(lp[k]) + math.exp(lp[k + 1])
+        q_hat = math.exp(lp[k]) / mass
+        ce = -(wt[k] * math.log(q_hat) + (1 - wt[k]) * math.log(1 - q_hat))
+        num += 2 * ((1 - w) * -math.log(mass) + w * ce)
+    num += -(lp[4] + lp[5])  # anchors: plain CE, unweighted
+    return num / sum(a * c for a, c in zip(wt, n))
+
+
+def test_mass_calibration_objective():
+    import torch
+
+    from rl_strategy.soft_training import soft_loss, soft_objective
+
+    b = _batch()
+    args = (b["seq_lp"], b["n_tok"], b["weight"], b["role"], b["example"], b["pair"])
+    v1 = soft_loss(b["seq_lp"], b["n_tok"], b["weight"])
+    assert torch.equal(soft_objective(*args, mass_cal_w=0.5), v1)  # w = 0.5 is V1 bit for bit
+    assert float(v1) == pytest.approx(_manual_w(b, 0.5), rel=1e-6)
+    for w in (0.4, 0.6, 0.67, 0.8):
+        assert float(soft_objective(*args, mass_cal_w=w)) == pytest.approx(_manual_w(b, w), rel=1e-6)
+    # more calibration weight: the loss moves toward 2 * CE on conflict examples, away from 2 * (-log M)
+    lo, hi = float(soft_objective(*args, mass_cal_w=0.05)), float(soft_objective(*args, mass_cal_w=0.95))
+    assert lo != hi
+    with pytest.raises(ValueError, match="replaces"):
+        soft_objective(*args, gamma=2.0, mass_cal_w=0.6)
+    with pytest.raises(ValueError, match=r"\(0, 1\)"):
+        soft_objective(*args, mass_cal_w=1.0)
+
+
+def _probe_rows(margins, masses, pos=0.02):
+    return [{"step": 8 * i, "margin": m, "mass": s, "q_hat_pos": pos} for i, (m, s) in enumerate(zip(margins, masses))]
+
+
+def test_tipping_and_largest_jump():
+    # mixed, then tips at step 16 and stays committed
+    t = basin.tipping("A", _probe_rows([0.3, 0.8, 2.4, 3.1, 3.0], [0.2, 0.3, 0.38, 0.45, 0.46]))
+    assert t["first_commit_step"] == 16 and t["stable_commit_step"] == 16 and t["committed_at_end"]
+    assert t["peak_margin"] == 3.1 and t["peak_step"] == 24
+    # B side: overshoots (committed at 8) and recovers -> first 8, never stable
+    t = basin.tipping("B", _probe_rows([-0.2, -2.5, -1.0, -0.6], [0.2, 0.4, 0.33, 0.31]))
+    assert t["first_commit_step"] == 8 and t["stable_commit_step"] is None and not t["committed_at_end"]
+    assert t["peak_margin"] == 2.5
+    # large margin but positional, or committed margin without mass: not committed
+    assert basin.tipping("A", _probe_rows([3.0], [0.5], pos=0.3))["first_commit_step"] is None
+    assert basin.tipping("A", _probe_rows([3.0], [0.2]))["first_commit_step"] is None
+    jump = basin.largest_jump([0.5, 0.6, 0.65, 0.7], [0.0, 0.5, 3.8, 4.0])
+    assert (jump["from"], jump["to"]) == (0.6, 0.65) and jump["margin_step"] == pytest.approx(3.3)
+    assert jump["requested_logit_step"] == pytest.approx(p3.logit(0.65) - p3.logit(0.6))
+    assert basin.agree_teacher_forced([{"order": "KL", "lp": math.log(0.5)},
+                                       {"order": "LK", "lp": math.log(0.7)}])["agree_p"] == pytest.approx(0.6)
+
+
+# --------------------------------------------------------------------------------------
+# Scripts
+# --------------------------------------------------------------------------------------
+def _run(monkeypatch, *argv):
+    monkeypatch.setattr(sys, "argv", ["p3_basin.py", *argv])
+    runpy.run_path(os.path.join(ROOT, "scripts", "p3_basin.py"), run_name="__main__")
+
+
+def test_train_jobs_and_guards(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    os.makedirs("data/P3")
+    open(p3.TWINS_FILE, "w").close()
+    calls = []
+
+    class Done:
+        returncode = 0
+
+    def fake_run(cmd, stdout, stderr):
+        calls.append(cmd[2:])
+        return Done()
+
+    import subprocess
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    _run(monkeypatch, "train", "--experiment", "sweep", "--shard", "1", "--num-shards", "3")
+    assert [c[-1] for c in calls] == basin.sweep_starts()[1::3]
+    assert all(c[:3] == ["train-one", "--experiment", "sweep"] for c in calls)
+    calls.clear()
+    _run(monkeypatch, "train", "--experiment", "tradeoff", "--w", "0.4", "0.8", "--names", "A63", "B63",
+         "--shard", "0")
+    assert calls == [["train-one", "--experiment", "tradeoff", "--w", w, "--name", n]
+                     for w in ("0.4", "0.8") for n in ("A63", "B63")]
+    for argv, msg in ((["--w", "0.5"], "V1"), (["--names", "A80"], "sweep levels"), (["--names", "N50"], "sweep")):
+        with pytest.raises(SystemExit):
+            _run(monkeypatch, "train", "--experiment", "tradeoff", *argv, "--shard", "0")
+        assert msg in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        _run(monkeypatch, "train", "--experiment", "sweep", "--w", "0.4", "--shard", "0")
+    with pytest.raises(SystemExit):
+        _run(monkeypatch, "train-one", "--experiment", "sweep", "--name", "A63", "--max-steps", "2")
+    assert "smoke test" in capsys.readouterr().err
+
+
+def _fake_run(runs, results, name, *, margin, mass, w=None, pos=0.02, acc=0.6, probe=None):
+    side, q = basin.parse_start(name)
+    final = os.path.join(runs, name, "final")
+    os.makedirs(final, exist_ok=True)
+    with open(os.path.join(final, "adapter_model.safetensors"), "wb") as f:
+        f.write(f"{name}{w}".encode())
+    sha = sha256_file(os.path.join(final, "adapter_model.safetensors"))
+    q_hat = 1 / (1 + math.exp(-margin))
+    write_json(os.path.join(results, f"{name}.json"),
+               {"adapter": final, "adapter_sha256": sha,
+                "tasks": {"conflict": {"S": q_hat, "P_pos": pos, "strategy_classifiable_rate": 0.9,
+                                       "format_parse_rate": 0.99},
+                          "agree": {"accuracy": acc, "format_parse_rate": 1.0}}})
+    lm = math.log(mass)
+    write_jsonl(os.path.join(results, f"{name}.records.jsonl"),
+                [{"task": "logprob_conflict", "id": f"c{i}", "order": "KL" if i % 2 == 0 else "LK",
+                  "lp_kite": lm + math.log(q_hat), "lp_lamp": lm + math.log(1 - q_hat)} for i in range(20)])
+    write_json(os.path.join(runs, name, "run_meta.json"),
+               {"gamma": 1.0, "pos_weight": 0.0, "mass_cal_w": w, "init_seed": p3.WARM_INIT_SEED, "order_seed": None,
+                "max_steps": p3.WARM_STEPS, "git": {"commit": "abc"}})
+    rows = probe or [{"step": s, "margin": margin * s / 256, "mass": mass, "q_hat_pos": pos, "q_hat": 0.5,
+                      "sampled": None} for s in range(0, 257, 8)]
+    write_jsonl(os.path.join(runs, name, "probe.jsonl"), rows)
+    return sha
+
+
+def _fake_sweep(jump_at=0.65):
+    runs, results = os.path.join("runs", "P3_basin", "sweep"), os.path.join("results", "P3_basin", "sweep")
+    for name in basin.sweep_starts():
+        side, q = basin.parse_start(name)
+        lean = 0.0 if side == "N" else (3.8 if q >= jump_at else 0.4 + (q - 0.58) * 2)
+        _fake_run(runs, results, name, margin=lean if side != "B" else -lean, mass=0.45 if lean > 3 else 0.3)
+    return runs, results
+
+
+def test_report_sweep(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    runs, _ = _fake_sweep()
+    # V1 trained A65 too: an identical adapter reproduces, another one does not
+    os.makedirs(os.path.join(p3.WARM_RUNS, "A65", "final"))
+    with open(os.path.join(p3.WARM_RUNS, "A65", "final", "adapter_model.safetensors"), "wb") as f:
+        f.write(b"A65None")
+    _run(monkeypatch, "report-sweep")
+    out = capsys.readouterr().out
+    assert "provisional" in out and "largest margin step: 0.64 -> 0.65" in out
+    assert "every shared start is the same" in out
+    report = json.load(open(os.path.join("results", "P3_basin", "sweep_report.json")))
+    a = {r["name"]: r for r in report["sides"]["A"]["rows"]}
+    assert a["A65"]["committed"] and not a["A64"]["committed"] and a["A65"]["v1"] == "same"
+    assert a["A70"]["tipping"]["first_commit_step"] is not None
+    b = {r["name"]: r for r in report["sides"]["B"]["rows"]}
+    assert b["B65"]["margin_view"] == pytest.approx(3.8) and b["N50"]["margin_view"] == pytest.approx(0.0)
+    for name in ("sweep_endpoints_raw", "sweep_endpoints_oriented", "sweep_trajectories_A", "sweep_trajectories_B",
+                 "sweep_margin_vs_mass"):
+        assert os.path.exists(os.path.join(basin.PLOTS, f"{name}.png"))
+    with open(os.path.join(p3.WARM_RUNS, "A65", "final", "adapter_model.safetensors"), "wb") as f:
+        f.write(b"other")
+    _run(monkeypatch, "report-sweep", "--no-plots")
+    assert "FAIL for A65" in capsys.readouterr().out
+    # a missing evaluation, a stale one, and a run trained with another setup are refused
+    os.remove(os.path.join("results", "P3_basin", "sweep", "B70.json"))
+    with pytest.raises(SystemExit, match="no evaluation"):
+        _run(monkeypatch, "report-sweep", "--no-plots")
+    _fake_run(runs, os.path.join("results", "P3_basin", "sweep"), "B70", margin=-3.8, mass=0.45)
+    with open(os.path.join(runs, "A70", "final", "adapter_model.safetensors"), "wb") as f:
+        f.write(b"changed")
+    with pytest.raises(SystemExit, match="not an evaluation"):
+        _run(monkeypatch, "report-sweep", "--no-plots")
+    _fake_run(runs, os.path.join("results", "P3_basin", "sweep"), "A70", margin=3.8, mass=0.45, w=0.4)
+    with pytest.raises(SystemExit, match="setup"):
+        _run(monkeypatch, "report-sweep", "--no-plots")
+
+
+def test_report_tradeoff(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    _fake_sweep()
+    for w in basin.TRADEOFF_W:
+        runs = os.path.join(basin.TRADEOFF_RUNS, basin.w_name(w))
+        results = os.path.join(basin.TRADEOFF_RESULTS, basin.w_name(w))
+        for name in basin.TRADEOFF_STARTS:
+            side = name[0]
+            m = 3.8 if w < 0.5 else 0.5
+            _fake_run(runs, results, name, margin=m if side == "A" else -m, mass=0.45 if w < 0.5 else 0.1, w=w)
+    _run(monkeypatch, "report-tradeoff")
+    out = capsys.readouterr().out
+    assert "w0.5" in out and "w0.4" in out and "+3.80/0.450" in out
+    report = json.load(open(os.path.join(basin.TRADEOFF_RESULTS, "tradeoff_report.json")))
+    assert report["ws"] == [0.4, 0.5, 0.6, 0.67, 0.75, 0.8]
+    assert report["readouts"]["w0.4"]["B63"]["committed"] and not report["readouts"]["w0.8"]["B63"]["committed"]
+    assert os.path.exists(os.path.join(basin.PLOTS, "tradeoff_endpoints.png"))
+
+
+def test_evaluate_p3_runs_dirs(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    mod = runpy.run_path(os.path.join(ROOT, "scripts", "evaluate.py"))
+    for bad in ("runs/P3/warm", "runs/L3/grpo_A", "results/P3_basin/sweep", "runs/P3_basin"):
+        with pytest.raises(SystemExit, match="--p3-runs"):
+            mod["p3_runs_models"]([bad])
+    with pytest.raises(SystemExit, match="does not exist"):
+        mod["p3_runs_models"](["runs/P3_basin/sweep"])
+    os.makedirs("runs/P3_basin/sweep/A63")
+    with pytest.raises(SystemExit, match="no finished run"):
+        mod["p3_runs_models"](["runs/P3_basin/sweep"])
+
+
+# --------------------------------------------------------------------------------------
+# Trainer
+# --------------------------------------------------------------------------------------
+@pytest.mark.network
+@pytest.mark.slow
+def test_train_soft_basin_probe_seeds_and_w(exp0):
+    """The basin probe logs teacher-forced rows every tf_every steps and sampled ones every sample_every steps without
+    changing training; w = 0.5 is V1's run bit for bit; the init and order seeds change the run."""
+    from rl_strategy import soft_training
+    from rl_strategy.soft_training import train_soft
+
+    p3.write_twins()
+    common = dict(model_id=TINY, max_steps=3, cpu=True)
+
+    def adapter(final):
+        return sha256_file(os.path.join(final, "adapter_model.safetensors"))
+
+    v1 = adapter(train_soft("A", 0.63, "runs/t/v1", name="A63", probe=None, **common))
+    import unittest.mock as mock
+
+    with mock.patch.multiple(basin, PROBE_TF_EVERY=1, PROBE_SAMPLE_EVERY=2, PROBE_SAMPLES=2, PROBE_PER_ORDER=4):
+        probed = adapter(train_soft("A", 0.63, "runs/t/probe", name="A63", probe="basin", mass_cal_w=0.5, **common))
+    assert probed == v1  # the probe (sampling included) changes nothing, and w = 0.5 is V1
+    rows = read_jsonl("runs/t/probe/probe.jsonl")
+    assert [r["step"] for r in rows] == [0, 1, 2, 3]
+    assert [r["sampled"] is not None for r in rows] == [True, False, True, True]
+    assert all(0 < r["agree_p"] <= 1 and r["agree_n"] == 8 and r["n"] == 8 for r in rows)
+    s = rows[0]["sampled"]
+    assert s["n_conflict"] == 8 * 2 and s["n_agree"] == 8 * 2 and 0 <= s["agree_parse"] <= 1
+    meta = json.load(open("runs/t/probe/run_meta.json"))
+    assert meta["probe"]["kind"] == "basin" and meta["probe"]["agree"]["n"] == 8 and meta["mass_cal_w"] == 0.5
+    assert meta["order_seed"] is None and meta["init_seed"] == p3.WARM_INIT_SEED
+    w4 = adapter(train_soft("A", 0.63, "runs/t/w4", name="A63", probe=None, mass_cal_w=0.4, **common))
+    init = train_soft("A", 0.63, "runs/t/init", name="A63", probe=None, init_seed=basin.INIT_SEED_BASE + 1, **common)
+    order = train_soft("A", 0.63, "runs/t/order", name="A63", probe=None, order_seed=basin.ORDER_SEED_BASE + 1,
+                       **common)
+    assert len({v1, w4, adapter(init), adapter(order)}) == 4
+    m_init, m_order = (json.load(open(f"runs/t/{t}/run_meta.json")) for t in ("init", "order"))
+    m_v1 = json.load(open("runs/t/v1/run_meta.json"))
+    assert m_init["lora_init_sha256"] != m_v1["lora_init_sha256"]
+    assert m_order["lora_init_sha256"] == m_v1["lora_init_sha256"]
+    assert m_order["example_order_sha256"] != m_v1["example_order_sha256"] == m_init["example_order_sha256"]
+    with pytest.raises(ValueError, match="replaces"):
+        train_soft("A", 0.63, "runs/t/bad", name="A63", probe=None, gamma=2.0, mass_cal_w=0.6, **common)
+    assert soft_training.train_soft_warm  # V1 / V2 entry point still there

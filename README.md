@@ -739,9 +739,10 @@ Manifest sha256: *(pending)*.
 |---|---|---|---|
 | 0 | freeze Experiment 0; Phase 1 pre-registration | no | done (digests deferred while exploratory) |
 | 1 | response curves on Experiment 0 ([docs/P1_spec.md](docs/P1_spec.md)) | no | done and frozen (10.4) |
-| 2 | mechanism matrix (below; primary outcome in 10.4) | yes | in progress, parallel with 3 |
-| 3 | soft-label intermediate starts (10.2); the m0 → m_T mapping measured directly, held-out q levels designated before training (10.4); GRPO and SFT | yes | V1 warm starts failed the continuum checks (10.2; frozen as a diagnostic, not used); V2 construction (10.5): γ removes the jump but costs mass, no variant passes yet; step 5 (advisor) = the γ {2, 3, 4} × λ {0, 0.25, 1, 4, 16} grid on the transition set, with a training-time probe, built; RL not launched |
-| 4 | generality: second task, Qwen3.5-4B, a non-Qwen model, another RL algorithm, reversal | yes | after 3 |
+| 2 | mechanism matrix (below; primary outcome in 10.4), into `runs/P2_mechanism` and `results/P2_mechanism` | yes | arms not built yet; the next build (advisor 2026-12-13: continue in parallel, do not pause) |
+| 3 | soft-label intermediate starts (10.2); the m0 → m_T mapping measured directly, held-out q levels designated before training (10.4); GRPO and SFT | yes | **construction search closed (advisor, 2026-12-13).** V1 failed the continuum checks (10.2); V2 (10.5): γ removes the jump but costs mass, and the γ × λ grid has no passing or near-passing variant. V1 and V2 are frozen artifacts (`freeze.py p3warm`); no RL from any of them |
+| 3b | P3_basin and P3_tradeoff (10.6): is V1's jump a sharp transition, a basin / path dependence, or a steep ordinary response; and does the mass-vs-calibration trade-off cause it | yes | Part A (dense sweep) and Part D (normalised objective) built; B and C after A |
+| 4 | generality: second task, Qwen3.5-4B, a non-Qwen model, another RL algorithm, reversal | yes | single-token task: tokenizer audit and generator to be built in parallel (10.6, Part E) |
 
 **Phase 2: the mechanism matrix.** Every arm runs from the Experiment 0 starts, with their data, LoRA init, LR and
 steps. Each masked arm is paired with a GRPO rollout seed s, and k_{s,t} is the number of that seed's 12 groups that
@@ -1159,7 +1160,7 @@ results are seen.
 | mirror | \|m_A + m_B\| ≤ max(0.25 · (\|m_A\| + \|m_B\|) / 2, 0.25 nat) at each level |
 | agree | \|acc(A_q) − acc(B_q)\| ≤ 0.05 at each level; the gap to N50 is reported |
 | parse | ≥ 0.90 (the advisor asks for "essentially perfect"; `grid` prints the lowest rate) |
-| mass | ≥ 0.25 (V1 ranged 0.29–0.62). Low mass is not cosmetic: at M = 0.12, a nominal 60/40 start puts about 7% and 5% of its probability on the two strategies, and most of it on neither |
+| mass | ≥ 0.25 (V1 ranged 0.29–0.62). Low mass is not cosmetic: at M = 0.12, a nominal 60/40 start puts about 7% and 5% of its probability on the two strategies, and most of it on neither. **The case that shows why this gate exists is `g4_p4` (step 5).** It passes monotone, holes and mirror, and its margins move smoothly, but its mass is 0.036–0.052. When its A70 reads q̂ = 0.612, it is not 60/40 uncertain between KITE and LAMP: about 4% of its probability is on the two answers combined, and the split within that sliver happens to be 60/40. The gate is what stopped us from reading a conditional ratio as a strategy mixture |
 
 Step 1:
 
@@ -1364,6 +1365,335 @@ uv run python scripts/p3_warm.py trajectory --variant g3_p1 --set transition
 ```
 
 `compare --set transition --variants ...` still gives the per-start numbers of any subset.
+
+### 10.6 P3_basin and P3_tradeoff (advisor, 2026-12-13)
+
+**Working hypothesis, to be confirmed or falsified, not assumed.** The original soft-label objective shows a sharp
+transition between mixed / shortcut solutions and committed high-mass ones. Stronger calibration pressure removes the
+commitment, but can instead drive probability mass away from both intended answers. We test two things:
+* whether the sharp transition reflects genuine path-dependent solution basins;
+* whether it arises from a trade-off between calibration and keeping mass on two valid computational strategies.
+
+Until Parts B and C are in, write "sharp transition" or "basin hypothesis", not "phase transition". The code and
+reports are kept neutral, so that either outcome is easy to report.
+
+**Layout.**
+* New phases write only to `runs|results/P3_basin`, `runs|results/P3_tradeoff` and `plots/P3_basin` (later also
+  `P2_mechanism`).
+* The closed warm-start search (`data/P3`, `runs/P3`, `results/P3`) is frozen as `p3warm`:
+  * `freeze.py` hashes every file;
+  * the tree is then made read-only;
+  * the new phases only read `data/P3/soft_twins.jsonl` and V1's adapters (for the reproduction check).
+
+**Code.**
+* `src/rl_strategy/basin.py`: levels, names, the commitment rule, tipping.
+* `soft_training.train_soft`: one trainer for V1, V2, P3_basin and P3_tradeoff.
+* `scripts/p3_basin.py`: train, report.
+* `evaluate.py --p3-runs`.
+* `tests/test_basin.py`.
+
+**Part A: the dense V1 sweep.**
+* **Starts.** N50, plus A and B at every q = 0.58, 0.59, …, 0.72. A has w_K = q; B is the exact mirror, w_K = 1 − q
+  (B63 targets 0.37 KITE). 31 runs.
+* **Setup.** Exactly V1's: γ = 1, λ = 0, V1's LoRA init seed, the twin data in file order, 256 steps, LR, batch and
+  optimiser. One run per start, deterministic.
+* **V1 reproduction check.** V1 also trained N50 and the 60, 65 and 70 levels, and `report-sweep` checks that those
+  final adapters are bit-identical to V1's.
+* **Logged every step** (`soft_log.jsonl`, as before): loss, training-batch q̂ and mass, the mass component −log M
+  and the calibration component CE(w_K, q̂).
+* **The probe** (`probe.jsonl`, `BasinProbe`). Its sets were fixed in code before any Part A result: the first 64
+  `conflict_eval` and the first 64 `agree_eval` rows of each cue order, all held out from training.
+  * **Teacher-forced**, at step 0, every 8 steps and the last step:
+    * q̂, margin, mass and teacher-forced position on the conflict rows;
+    * on the agree rows, the mean P(correct answer). That is the probability that a T = 1 sample is exactly the
+      answer string, a deterministic stand-in for agree accuracy.
+  * **Sampled**, at step 0, every 16 steps and the last step: 4 samples per prompt at T = 1, with fixed seeds (the
+    same random numbers at every step):
+    * S, P_pos, parse and classifiable rates on the conflict rows;
+    * accuracy and parse on the agree rows.
+  * **It reads the model and changes nothing.** Eval mode, no gradients, every RNG state restored; a CPU test checks
+    the adapter is bit-identical with and without it.
+* **Endpoints.** `evaluate.py --p3-runs` runs the usual conflict, agree and logprob readout on the full eval sets.
+* **Provisional commitment rule** (the advisor's example; `basin.py`). A probe row or endpoint is committed if all
+  three hold:
+  * oriented margin ≥ 2.0 nats;
+  * mass ≥ 0.35;
+  * teacher-forced position ≤ 0.10.
+
+  It is teacher-forced position because sampled P_pos on 128 prompts is too noisy for a per-step rule (finding 2
+  above). From the probe trajectory, `report-sweep` gives:
+  * the first committed step;
+  * the step from which a run stays committed to the end ("stable");
+  * the peak oriented margin and its step, which shows overshoot and recovery as in V1's step 1.
+
+  The rule may be adjusted once from Part A. It is then frozen (`COMMIT_RULE_FROZEN = True`, in a commit) before
+  Part B.
+* **`report-sweep`.**
+  * Per side: the endpoint table, tipping, the V1 reproduction check, and the largest oriented-margin step between
+    adjacent levels against the requested logit step.
+  * Plots in `plots/P3_basin`:
+    * endpoints, raw against the requested P(y_K), and with B oriented next to A;
+    * probe trajectories for every level, oriented margin, mass, q̂ and position against the optimizer step;
+    * endpoint oriented margin against mass, coloured by level.
+* **What to look for** (advisor):
+  * a steep but smooth curve (margin rising step by step across 0.61–0.65);
+  * a sharp transition (mixed up to some q, committed from the next level, few endpoints in between);
+  * delayed tipping (mixed for a long stretch, then a fast jump); record the step.
+
+**Part D: the normalised mass / calibration objective (P3_tradeoff).** A mechanism experiment, not a search for
+starts: no V2 gate applies.
+* **The loss.** Per conflict example, L_w = 2 · [(1 − w) · (−log M) + w · CE(w_K, q̂)]. Anchors keep plain CE and the
+  token-weighted denominator is V1's.
+* **w = 0.5 is V1 bit for bit** (tested), so its runs are Part A's and are not re-trained.
+* **Grid.** w ∈ {0.40, 0.60, 0.67, 0.75, 0.80} at A/B 60, 63, 65 and 67: 40 runs. Shift 63 and 67 to the transition
+  Part A finds (`--names`).
+* **Relation to step 4.** L_w is proportional to −log M + (w / (1 − w)) · CE. So w = 0.67, 0.75 and 0.80 are γ ≈ 2,
+  3 and 4 of step 4, except that the factor 2(1 − w) also shifts the conflict-vs-anchor balance. w = 0.40 (γ ≈ 0.67)
+  is the new direction: more mass pressure.
+* **Prediction of the mass-vs-calibration explanation.** Raising w reduces both commitment and mass. Lowering it
+  (w = 0.40) moves states toward commitment, i.e. the transition to lower q.
+
+**Parts B and C: built after Part A, using its numbers.**
+* **B: seeds.** At 3–5 levels around the transition, both sides, run two separate seed sets: 20 LoRA-init seeds with
+  the data order fixed, then 20 data-order seeds with the init fixed. Never both at once. The order seed shuffles
+  order-twin pairs as units, so batches stay twin-paired and order-balanced. The trainer already takes both seeds
+  (`init_seed`, `order_seed`; tested).
+  * Report the whole distribution of final oriented margins per level, not just the mean.
+  * Also report P(commit | q), the median tipping step, and mass and position conditional on the outcome.
+  * A bimodal distribution supports two solution modes; a unimodal one that shifts with q argues against.
+* **C: hysteresis under a common objective.**
+  * **Sources:** a clean mixed run and a clean committed run, per side.
+  * **Training:** both continue under the same boundary q, frozen from A and B, with the same data, order, optimiser
+    and LR. Readouts at 1×, 2× and 4× the original duration.
+  * **One run gives all three durations.** The LR schedule is constant with no warmup and the data order repeats, so
+    the 1× and 2× states are exactly the 256 and 512 checkpoints of the 4× run.
+  * **Displacement** is measured from the source checkpoint.
+  * **Optional:** up and down curricula over q.
+
+**Parts E–G, in parallel.**
+* **E:** the single-token task (tokenizer audit, then the generator).
+* **F:** the Phase 2 arms (10.1).
+* **G:** the binwise primary of 10.4.
+
+They are separate builds, and none of them feeds Phase 3.
+
+**Decision rules (advisor).**
+* **Call it a steep nonlinear optimisation response, not a basin,** if:
+  * the sweep is smooth;
+  * the seed outcomes are unimodal;
+  * the two sources converge under a common objective;
+  * longer training erases the path dependence.
+* **The basin reading becomes credible** with:
+  * a narrow transition region;
+  * bimodal seed outcomes near it;
+  * mixed and committed sources that stay apart under one objective;
+  * up/down hysteresis.
+* **The mass / calibration mechanism becomes credible** if:
+  * a higher w lowers commitment and mass;
+  * a lower w moves states toward commitment;
+  * both reproduce across seeds;
+  * ideally, the trade-off is weaker or absent in the single-token task.
+
+**Commands.** First, freeze the closed warm-start search. `write` prints the manifest's sha256; paste it back so it
+can be recorded in `freeze.py`.
+
+```bash
+uv run python scripts/freeze.py write p3warm
+```
+
+```bash
+chmod -R a-w data/P3 runs/P3 results/P3 results/freeze/p3warm.json
+```
+
+```bash
+uv run python scripts/freeze.py check p3warm
+```
+
+A short GPU smoke test: 16 steps into a separate directory. Its log shows how long the probe takes, and
+`probe.jsonl` should have rows at steps 0, 8 and 16, with `sampled` at 0 and 16.
+
+```bash
+mkdir -p runs/P3_basin results/P3_basin runs/P3_tradeoff results/P3_tradeoff
+```
+
+```bash
+CUDA_VISIBLE_DEVICES=0 uv run python scripts/p3_basin.py train-one --experiment sweep --name A63 --max-steps 16 --out runs/P3_basin/smoke/A63
+```
+
+Part A training, one command per GPU (31 runs; finished runs are skipped):
+
+```bash
+CUDA_VISIBLE_DEVICES=0 nohup uv run python scripts/p3_basin.py train --experiment sweep --shard 0 --num-shards 3 > runs/P3_basin/train_sweep_0.log 2>&1 &
+```
+
+```bash
+CUDA_VISIBLE_DEVICES=1 nohup uv run python scripts/p3_basin.py train --experiment sweep --shard 1 --num-shards 3 > runs/P3_basin/train_sweep_1.log 2>&1 &
+```
+
+```bash
+CUDA_VISIBLE_DEVICES=2 nohup uv run python scripts/p3_basin.py train --experiment sweep --shard 2 --num-shards 3 > runs/P3_basin/train_sweep_2.log 2>&1 &
+```
+
+Evaluation, after all three have finished:
+
+```bash
+CUDA_VISIBLE_DEVICES=0 nohup uv run python scripts/evaluate.py --difficulty L3 --p3-runs runs/P3_basin/sweep --tasks conflict agree logprob --agree-samples 8 --shard 0 --num-shards 3 > results/P3_basin/eval_sweep_0.log 2>&1 &
+```
+
+```bash
+CUDA_VISIBLE_DEVICES=1 nohup uv run python scripts/evaluate.py --difficulty L3 --p3-runs runs/P3_basin/sweep --tasks conflict agree logprob --agree-samples 8 --shard 1 --num-shards 3 > results/P3_basin/eval_sweep_1.log 2>&1 &
+```
+
+```bash
+CUDA_VISIBLE_DEVICES=2 nohup uv run python scripts/evaluate.py --difficulty L3 --p3-runs runs/P3_basin/sweep --tasks conflict agree logprob --agree-samples 8 --shard 2 --num-shards 3 > results/P3_basin/eval_sweep_2.log 2>&1 &
+```
+
+```bash
+uv run python scripts/p3_basin.py report-sweep
+```
+
+Part D, after the sweep report: if the transition is elsewhere, replace 63 and 67 via `--names` in all six commands.
+Training, then evaluation, then the report:
+
+```bash
+CUDA_VISIBLE_DEVICES=0 nohup uv run python scripts/p3_basin.py train --experiment tradeoff --shard 0 --num-shards 3 > runs/P3_tradeoff/train_0.log 2>&1 &
+```
+
+```bash
+CUDA_VISIBLE_DEVICES=1 nohup uv run python scripts/p3_basin.py train --experiment tradeoff --shard 1 --num-shards 3 > runs/P3_tradeoff/train_1.log 2>&1 &
+```
+
+```bash
+CUDA_VISIBLE_DEVICES=2 nohup uv run python scripts/p3_basin.py train --experiment tradeoff --shard 2 --num-shards 3 > runs/P3_tradeoff/train_2.log 2>&1 &
+```
+
+```bash
+CUDA_VISIBLE_DEVICES=0 nohup uv run python scripts/evaluate.py --difficulty L3 --p3-runs runs/P3_tradeoff/w0.4 runs/P3_tradeoff/w0.6 runs/P3_tradeoff/w0.67 runs/P3_tradeoff/w0.75 runs/P3_tradeoff/w0.8 --tasks conflict agree logprob --agree-samples 8 --shard 0 --num-shards 3 > results/P3_tradeoff/eval_0.log 2>&1 &
+```
+
+```bash
+CUDA_VISIBLE_DEVICES=1 nohup uv run python scripts/evaluate.py --difficulty L3 --p3-runs runs/P3_tradeoff/w0.4 runs/P3_tradeoff/w0.6 runs/P3_tradeoff/w0.67 runs/P3_tradeoff/w0.75 runs/P3_tradeoff/w0.8 --tasks conflict agree logprob --agree-samples 8 --shard 1 --num-shards 3 > results/P3_tradeoff/eval_1.log 2>&1 &
+```
+
+```bash
+CUDA_VISIBLE_DEVICES=2 nohup uv run python scripts/evaluate.py --difficulty L3 --p3-runs runs/P3_tradeoff/w0.4 runs/P3_tradeoff/w0.6 runs/P3_tradeoff/w0.67 runs/P3_tradeoff/w0.75 runs/P3_tradeoff/w0.8 --tasks conflict agree logprob --agree-samples 8 --shard 2 --num-shards 3 > results/P3_tradeoff/eval_2.log 2>&1 &
+```
+
+```bash
+uv run python scripts/p3_basin.py report-tradeoff
+```
+
+**Step 5 result (2026-12-13).** `grid --set transition`; every number is the worst start (* = fails its gate):
+
+| variant | monotone | holes | mirror | position | agree \|A−B\| | parse | mass | gates failed |
+|---|---|---|---|---|---|---|---|---|
+| `g2_p0` | FAIL | pass | FAIL | 0.378* | 0.060* | 0.999 | 0.251 | 4 |
+| `g2_p0.25` | pass | pass | FAIL | 0.172* | 0.046 | 0.996 | 0.137* | 3 |
+| `g2_p1` | pass | FAIL | FAIL | 0.183* | 0.055* | 0.995 | 0.058* | 5 |
+| `g2_p4` | FAIL | pass | FAIL | 0.185* | 0.059* | 1.000 | 0.040* | 5 |
+| `g2_p16` | FAIL | pass | pass | 0.372* | 0.552* | 1.000 | 0.016* | 4 |
+| `g3_p0` | FAIL | pass | FAIL | 0.237* | 0.129* | 0.999 | 0.184* | 5 |
+| `g3_p0.25` | pass | pass | FAIL | 0.270* | 0.034 | 1.000 | 0.089* | 3 |
+| `g3_p1` | pass | FAIL | FAIL | 0.279* | 0.044 | 0.999 | 0.060* | 4 |
+| `g3_p4` | pass | pass | FAIL | 0.169* | 0.042 | 1.000 | 0.038* | 3 |
+| `g3_p16` | FAIL | pass | pass | 0.200* | 0.028 | 0.999 | 0.016* | 3 |
+| `g4_p0` | FAIL | pass | FAIL | 0.127* | 0.089* | 0.998 | 0.120* | 5 |
+| `g4_p0.25` | pass | pass | FAIL | 0.155* | 0.069* | 1.000 | 0.069* | 4 |
+| `g4_p1` | pass | pass | FAIL | 0.232* | 0.058* | 1.000 | 0.048* | 4 |
+| `g4_p4` | pass | pass | pass | 0.128* | 0.107* | 0.999 | 0.036* | 3 |
+| `g4_p16` | FAIL | pass | pass | 0.199* | 0.065* | 1.000 | 0.023* | 4 |
+
+The same mass and position numbers, as γ × λ:
+
+| lowest mass | λ = 0 | 0.25 | 1 | 4 | 16 |
+|---|---|---|---|---|---|
+| γ = 2 | 0.251 | 0.137 | 0.058 | 0.040 | 0.016 |
+| γ = 3 | 0.184 | 0.089 | 0.060 | 0.038 | 0.016 |
+| γ = 4 | 0.120 | 0.069 | 0.048 | 0.036 | 0.023 |
+
+| worst position | λ = 0 | 0.25 | 1 | 4 | 16 |
+|---|---|---|---|---|---|
+| γ = 2 | 0.378 | 0.172 | 0.183 | 0.185 | 0.372 |
+| γ = 3 | 0.237 | 0.270 | 0.279 | 0.169 | 0.200 |
+| γ = 4 | 0.127 | 0.155 | 0.232 | 0.128 | 0.199 |
+
+1. **Nothing passes, and nothing comes close.** Every variant fails at least three gates. There is no exploratory
+   backup: the only variant with mass ≥ 0.20 is `g2_p0`, and it fails four other gates. There is no near-passing
+   variant either. By the stop rule fixed before the run, this family of objectives is closed: no λ = 64, no longer
+   training, no other rank.
+2. **The order penalty does not buy the position gate.** No variant reaches 0.10. The best is `g4_p0` at 0.127,
+   which has no penalty at all. Position is not monotone in λ:
+   * at γ = 3 and 4, λ = 0.25–1 is worse than λ = 0;
+   * at every γ, λ = 16 is worse than λ = 4.
+
+   The penalty acts on the teacher-forced margins of the training twins. The gate reads held-out prompts and takes
+   the larger of the teacher-forced and the sampled measure. It is the sampled one that fails (per-start diagnosis
+   below).
+3. **The penalty costs mass steeply.**
+   * Lowest mass falls with λ at every γ. λ = 0.25 alone halves it at γ = 2 (0.251 → 0.137).
+   * At λ ≥ 1 it is at most 0.06 and nearly the same for all three γ, so the penalty, not calibration, sets it.
+   * At M = 0.05, a nominal 60/40 start puts about 3% and 2% of its probability on the two strategies.
+4. **The remaining gates trade against each other.**
+   * Mirror passes only at λ = 16 and at `g4_p4`, where mass is at most 0.04.
+   * Monotone fails at λ = 0 and at λ = 16 for every γ, and at `g2_p4`.
+   * Agree passes only at `g2_p0.25` and at γ = 3 with λ ≥ 0.25. `g2_p16` breaks one side's agree accuracy
+     (|A−B| 0.552).
+   * Parse is essentially perfect throughout (≥ 0.995).
+5. **What this says about the advisor's hypothesis.** The mass loss under the penalty fits the idea that the
+   positional shortcut is a mass strategy, but it is not independent evidence for it:
+   * mass falls even where held-out position does not;
+   * Adam's rescaling predicts a mass fall on its own, because any added term weakens −log M relative to the rest
+     (see "Watch agree competence" above).
+
+   The secondary hypothesis stays secondary.
+
+**Conclusion (the outcome step 5 anticipated).** Under this model and training budget, these three objectives are
+mutually difficult:
+* two calibrated source policies;
+* substantial mass on both valid answers;
+* no positional shortcut.
+
+Phase 3 RL is not launched on any V2 start. The next step is the advisor's choice between a fundamentally different
+construction and the basin / phase-transition question.
+
+**Per-start diagnosis (`summary --variant ... --set transition`, 2026-12-13).** It answers which half of the
+position gate fails (finding 2):
+
+| | `g4_p4` | `g2_p16` |
+|---|---|---|
+| teacher-forced position, worst start | 0.085 (B65) | 0.043 (A70) |
+| sampled P_pos, worst start | 0.128 (A70) | 0.372 (A65) |
+| q̂, A55 → A70 (targets 0.55 → 0.70) | 0.513, 0.540, 0.545, 0.612 | 0.503, 0.503, 0.509, 0.502 |
+| mass | 0.036–0.052 | 0.016–0.039 |
+| agree accuracy | 0.527–0.634 (A55 0.527, B55 0.634) | A55 0.010, A65 0.006, B65 0.409; the rest 0.56–0.59 |
+
+* **The penalty does remove teacher-forced position.** What fails is the sampled P_pos. That is computed over
+  samples that give the KITE or LAMP answer, which at 2–5% mass are few, so there it is both noisy and of little
+  meaning.
+* **λ = 16 erases the targets.** At `g2_p16` every start ends at q̂ ≈ 0.50, and its training q̂ never leaves
+  0.48–0.53. Three starts lose their arithmetic almost completely (agree accuracy ≈ 0.01).
+* **`g4_p4` compresses the targets.** A70 reaches 0.612 and A65 only 0.545.
+
+**Three regimes, not two (advisor, 2026-12-13).**
+
+1. **High-mass committed:** V1's A65, A70 and B70. One strategy dominates, mass is healthy, position is low.
+2. **Moderate-mass mixed / positional:** V1's near-neutral starts and γ = 2. Both strategies stay somewhat live, and
+   position becomes a shortcut.
+3. **Low-mass conditional calibration:** `g4_p4` and above all `g2_p16`. q̂ can look well calibrated only because
+   the model has largely stopped putting probability on KITE or on LAMP.
+
+The third regime is why the mass gate exists (acceptance table, mass row).
+
+**Advisor's decision (2026-12-13).**
+* The construction search is finished.
+* V1, V2 γ-only and the whole γ × λ grid are frozen artifacts (`freeze.py p3warm`, 10.6).
+* None of them is used for RL.
+* Ruled out:
+  * λ = 64;
+  * a higher LoRA rank;
+  * a longer V2 budget;
+  * a lower mass gate.
+* The jump itself becomes the object of study (10.6).
 
 ## Diagnostics
 

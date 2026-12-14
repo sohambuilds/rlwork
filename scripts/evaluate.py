@@ -22,6 +22,8 @@ Models
     --p3-warm                         -> every Phase 3 soft-label warm start, runs/P3/warm/<name>/final (README 10.2)
     --p3-variant g1_p0 g4_p0 [...]    -> every trained start of each V2 construction, runs/P3/warm_v2/<v>/<name>/final,
                                          written to results/P3/warm_v2/<v> (README 10.5; no --out-dir)
+    --p3-runs runs/P3_basin/sweep [...] -> every finished run (<dir>/<name>/final) of these dirs under runs/P3_basin
+                                         or runs/P3_tradeoff, written to the mirror dir under results/ (README 10.6)
     --run-dir runs/L3/grpo_A [...]    -> per run: step_0 (the start model + the fresh zero LoRA) + every
                                          checkpoint-N, with LoRA displacement from step_0, written to
                                          results/<d>/runs/<run> (LR calibration runs: results/<d>/lrcal/<run>).
@@ -225,6 +227,27 @@ def p3_variant_models(variants):
     return out
 
 
+P3_RUN_PHASES = ("P3_basin", "P3_tradeoff")
+
+
+def p3_runs_models(dirs):
+    """(name, base, adapter, out_dir) of every finished run in each directory of runs under runs/P3_basin or
+    runs/P3_tradeoff (README 10.6), written to the mirror directory under results/."""
+    out = []
+    for d in dirs:
+        parts = os.path.normpath(d).split(os.sep)
+        if len(parts) < 3 or parts[0] != "runs" or parts[1] not in P3_RUN_PHASES:
+            raise SystemExit(f"--p3-runs takes a directory of runs under runs/{{{','.join(P3_RUN_PHASES)}}}/, got {d}")
+        if not os.path.isdir(d):
+            raise SystemExit(f"{d} does not exist")
+        found = sorted(n for n in os.listdir(d) if os.path.exists(os.path.join(d, n, "final", "adapter_model.safetensors")))
+        if not found:
+            raise SystemExit(f"no finished run in {d}")
+        results = os.path.join("results", *parts[1:])
+        out += [(n, *model_from_path(os.path.join(d, n, "final")), results) for n in found]
+    return out
+
+
 def run_out_dir(difficulty, run_dir, meta):
     """results/<d>/runs/<run>, or results/<d>/lrcal/<run> for an LR calibration run."""
     kind = "lrcal" if meta.get("purpose") == "lr_calibration" else "runs"
@@ -258,6 +281,8 @@ def main():
     parser.add_argument("--p3-warm", action="store_true", help="add every Phase 3 warm start (runs/P3/warm/*/final)")
     parser.add_argument("--p3-variant", nargs="+", default=[],
                         help="add every trained start of these V2 constructions (runs/P3/warm_v2/<v>/*/final)")
+    parser.add_argument("--p3-runs", nargs="+", default=[],
+                        help="every finished run in these dirs, e.g. runs/P3_basin/sweep (-> results/P3_basin/sweep)")
     parser.add_argument("--run-dir", nargs="+", default=[], help="one or more training run dirs")
     parser.add_argument("--tasks", nargs="+", choices=TASKS, required=True)
     parser.add_argument("--reward-difficulties", nargs="+", default=list(config.DIFFICULTIES),
@@ -313,6 +338,10 @@ def main():
         if args.out_dir is not None:
             parser.error("--p3-variant writes each construction to results/P3/warm_v2/<variant>; leave out --out-dir")
         models += [(name, base, path, {"out_dir": out}) for name, base, path, out in p3_variant_models(args.p3_variant)]
+    if args.p3_runs:
+        if args.out_dir is not None:
+            parser.error("--p3-runs writes each dir to its mirror under results/; leave out --out-dir")
+        models += [(name, base, path, {"out_dir": out}) for name, base, path, out in p3_runs_models(args.p3_runs)]
     for run_dir in args.run_dir:
         run_models, start_adapter, run_meta = expand_run_dir(run_dir)
         if run_meta.get("purpose") == "lr_calibration" and set(STRATEGY_TASKS) & set(args.tasks):
@@ -322,7 +351,8 @@ def main():
                "run_meta": run_meta, "start_adapter": start_adapter}
         models += [(name, base, path, ctx) for name, base, path in run_models]
     if not models:
-        parser.error("nothing to evaluate: give --models, --starts, --blend, --p3-warm, --p3-variant and/or --run-dir")
+        parser.error("nothing to evaluate: give --models, --starts, --blend, --p3-warm, --p3-variant, --p3-runs "
+                     "and/or --run-dir")
 
     data = {}
     data_hashes = {}
