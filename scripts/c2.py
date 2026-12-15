@@ -696,7 +696,7 @@ def load_step(job, step: int, side: str, keep: set) -> dict:
             "sampled": c2.sampled_share(records, side, keep) if "conflict" in t else None,
             "agree_accuracy": t["agree"]["accuracy"],
             "agree_p": c2.mean(math.exp(r["lp"]) for r in records if r["task"] == "logprob_agree"),
-            "h2": -math.log(collision), "greedy_entropy": t["greedy_entropy"]["mean_token_entropy"],
+            "h2": -math.log(collision) if collision else math.inf, "greedy_entropy": t["greedy_entropy"]["mean_token_entropy"],
             "kl": t["drift"]["mean_kl"]}
 
 
