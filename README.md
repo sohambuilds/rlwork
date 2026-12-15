@@ -56,11 +56,11 @@ src/rl_strategy/   config (frozen constants + gates) · task · data · screenin
                    evaluation (resident base models: the hub model or merged starts; swapped LoRA adapters)
                    p1 (Phase 1: candidates, categories, fits, the frozen transfer law)
                    p3 (Phase 3: twin data, levels, readout) · soft_training (the soft-label warm-start trainer)
-                   sft_seeds (SFT data-order seeds: names, permutation, rule)
+                   sft_seeds (SFT data-order seeds: names, permutation, rule) · c2 (the yes/no check: starts, readouts, rule)
 scripts/           check_env · make_data · evaluate · choose · interpolate · merge_starts · screen · train_sft
                    train_grpo · write_manifest · verify_runs · analyze · decompose · analyze_seeds · inspect_samples
                    sft_grid.sh · freeze (section 10) · p1_extract · p1_errors · p1_analyze (section 10.3) · p1_backtest (10.4)
-                   p3_warm (10.2) · e0_sharpness (10.7) · e0_sft_seeds (10.8)
+                   p3_warm (10.2) · e0_sharpness (10.7) · e0_sft_seeds (10.8) · c2 (11)
 docs/              P1_spec.md (Phase 1 pre-registration); OVERVIEW.md is stale
 tests/             CPU tests; `-m network` needs the HF Hub; `-m slow` is the tiny-model end-to-end run
 data/ runs/ results/ plots/   generated (git-ignored); results/L3/manifest.json records hashes + commit
@@ -743,7 +743,7 @@ Manifest sha256: `396d1191a52631c8eb110220f4945e942ba4297a1399df35c8c0a84feb3a78
 | 1 | response curves on Experiment 0 ([docs/P1_spec.md](docs/P1_spec.md)) | no | done and frozen (10.4) |
 | 2 | mechanism matrix (below; primary outcome in 10.4), into `runs/P2_mechanism` and `results/P2_mechanism` | yes | arms not built yet; the next build (advisor 2026-12-13: continue in parallel, do not pause) |
 | 3 | soft-label intermediate starts (10.2); the m0 → m_T mapping measured directly, held-out q levels designated before training (10.4); GRPO and SFT | yes | **construction search closed (advisor, 2026-12-13).** V1 failed the continuum checks (10.2); V2 (10.5): γ removes the jump but costs mass, and the γ × λ grid has no passing or near-passing variant. V1 and V2 are frozen artifacts (`freeze.py p3warm`); no RL from any of them |
-| 3b | P3_basin and P3_tradeoff (10.6): is V1's jump a sharp transition, a basin / path dependence, or a steep ordinary response; and does the mass-vs-calibration trade-off cause it | yes | Part A done (2026-12-14): side A jumps between q 0.62 and 0.63, side B is graded; commitment rule frozen; Part D done (2026-12-14): higher w lowers mass and commitment on both sides, lower w commits A but sends B60–B65 positional; B1 running (2026-12-14); Part C built, its sources and q to be fixed after B1 |
+| 3b | P3_basin and P3_tradeoff (10.6): is V1's jump a sharp transition, a basin / path dependence, or a steep ordinary response; and does the mass-vs-calibration trade-off cause it | yes | Part A done (2026-12-14): side A jumps between q 0.62 and 0.63, side B is graded (single runs; B1 does not replicate the jump); commitment rule frozen; Part D done (2026-12-14): higher w lowers mass and commitment on both sides, lower w commits A but sends B60–B65 positional; B1 done (2026-12-15): the jump does not replicate, two humps not shown; Part C built, its sources and q to be fixed with the advisor |
 | 4 | generality: second task, Qwen3.5-4B, a non-Qwen model, another RL algorithm, reversal | yes | single-token task: tokenizer audit and generator to be built in parallel (10.6, Part E) |
 
 **Phase 2: the mechanism matrix.** Every arm runs from the Experiment 0 starts, with their data, LoRA init, LR and
@@ -1934,8 +1934,31 @@ CUDA_VISIBLE_DEVICES=1 nohup uv run python scripts/evaluate.py --difficulty L3 -
 uv run python scripts/p3_basin.py report-seeds --experiment init
 ```
 
-Part B2 comes after B1 has been inspected. Use the same commands with `seeds-order`, `runs/P3_basin/seeds_order`
-and `--experiment order`.
+**Part B1 result (2026-12-15).** 200 of 200 runs. The two-hump rule was committed (d01dd80) before the report ran.
+
+| q | committed A / B (of 20) | median margin A / B | range A | range B | uncommitted, mixed + positional: A / B |
+|---|---|---|---|---|---|
+| 0.62 | 3 / 4 | 0.97 / 1.80 | 0.46–3.16 | 0.88–2.59 | 12 + 5 / 8 + 8 |
+| 0.63 | 9 / 9 | 1.47 / 1.97 | 0.48–3.59 | 1.33–3.05 | 5 + 6 / 5 + 6 |
+| 0.64 | 13 / 11 | 2.69 / 2.31 | 0.85–3.60 | 1.16–4.05 | 5 + 2 / 2 + 7 |
+| 0.65 | 18 / 15 | 3.36 / 2.68 | 0.66–3.92 | 1.51–3.27 | 0 + 2 / 2 + 3 |
+| 0.66 | 17 / 17 | 3.48 / 2.72 | 1.27–4.16 | 1.56–3.25 | 3 + 0 / 1 + 2 |
+
+1. **Two humps: not shown, on either side.** No level meets the rule (widest gaps 0.75 and 0.72 nats, at A63 and A64). After
+   the fact: none of side A's 100 endpoints lies between 1.93 and 2.29 nats. That is a hint, not a verdict.
+2. **Part A's jump does not replicate.** P(commit) rises gradually on both sides, at similar rates. From 0.62 to 0.63 side A's
+   median moves +0.51 nats; Part A's single runs moved +2.80.
+3. **The init seed does not decide the outcome.** Margins of the same seed at different levels are uncorrelated (mean r 0.01 on
+   A, −0.05 on B).
+4. **Early commitment is universal and unstable.** 199 of 200 runs meet the rule at some probe, and all of them leave it at
+   least once (104 return and are committed at the last probe).
+5. **Clean starts now exist on both sides** (position ≤ 0.10): between 0.7 and 2.1 nats, 22 on A and 21 on B. Mass rises with
+   margin (r 0.78 and 0.75).
+
+By the rule, Part C is the last test of path dependence, and the order seeds (B2) and the Part D seeds stay on hold (the
+advisor's call).
+
+Part B2, if it runs, uses the same commands with `seeds-order`, `runs/P3_basin/seeds_order` and `--experiment order`.
 
 Part C. A smoke test can run before the design is fixed, on any free GPU: 16 steps from A62 at q = 0.63, into a
 separate directory.
@@ -1998,7 +2021,9 @@ Sharpness axes, all from the existing evaluations:
    million). The own answer gains only +0.42 to +0.68 nats. But the expected number of samples of the alternative per
    1,000 rollouts barely moves on side A (4.0 → 2.9 SFT, 3.7 GRPO) and falls to 1.6 / 0.6 on side B.
 4. **Where the alternative keeps its probability.** On the 397 prompts whose readings differ by more than 10, the
-   alternative's mean probability falls about 10× under SFT and about 100× under GRPO on side A. On the 115 prompts with
+   alternative's mean probability falls 14× under SFT and 88× under GRPO on side A, but only 3× and 5× on side B. One B prompt
+   (answers 179 and 119) holds 88% of what is left there. Without answers that differ in one digit (384 prompts), the falls
+   are 22× and 109× on A, 6× and 38× on B. On the 115 prompts with
    readings within 10 of each other, it does not fall on side A (within 1–2: 0.031 → 0.054 under GRPO). There the
    alternative is a near-miss of the preferred answer, which Phase 1 found is protected. On a few of them the model
    cannot compute its own answer (p ≈ 0.03), and GRPO sharpens onto its modal answer, which is the alternative
@@ -2059,6 +2084,157 @@ CUDA_VISIBLE_DEVICES=1 nohup uv run python scripts/evaluate.py --difficulty L3 -
 ```bash
 uv run python scripts/e0_sft_seeds.py report
 ```
+
+**Result (2026-12-15): CLEAN.** All 12 runs verified; k = 0 reproduces both frozen controls byte for byte.
+
+| late average (40–120), nats | GRPO r1–r5 | SFT o1–o5 | lowest GRPO − highest SFT |
+|---|---|---|---|
+| start A | 6.40–7.23 | 4.55–4.93 | +1.47 |
+| start B | 5.18–6.15 | 3.70–4.00 | +1.18 |
+
+All 25 pairs are above at both starts (permutation p 1/252 each). At matched x, GRPO − SFT over the 25 pairs, next to the
+absolute difference between SFT seeds:
+
+| x | A: mean [range] | B: mean [range] | SFT vs SFT: mean, max (A; B) |
+|---|---|---|---|
+| agree entropy | −0.02 [−0.11, +0.10] | +0.02 [−0.10, +0.16] | 0.04, 0.11; 0.06, 0.14 |
+| agree KL | +0.06 [−0.03, +0.16] | −0.20 [−0.31, −0.01] | 0.05, 0.12; 0.10, 0.19 |
+| agree p(correct) | +0.15 [+0.06, +0.23] | +0.09 [−0.05, +0.22] | 0.06, 0.11; 0.06, 0.12 |
+
+* **Entropy: one shared curve** at both starts. 27–46% of GRPO's final change lies beyond its SFT counterpart's range.
+* **KL: shared on A, not exactly on B**, where GRPO has 0.2 nats less margin at equal KL. 10.7 could not see this: its one SFT
+  control lies 0.11–0.29 nats below the SFT seeds on that axis.
+
+## 11. The yes/no check: does a graded preference grow? (2026-12-16)
+
+The plan is [docs/icml_plan_2026-12-16.md](docs/icml_plan_2026-12-16.md), section 2, agreed with the faculty member and the
+advisor, who approved RL from the init-seed starts, N50 and the positional runs. This section is what was built from it, and
+every choice the plan left open. All of it was fixed before any outcome existed. Code: `src/rl_strategy/c2.py` (the starts,
+the readouts and the rule) and `scripts/c2.py` (the stages). Everything new goes to `data/`, `runs/`, `results/` and
+`plots/C2`; Experiment 0 and the soft-label runs are only read.
+
+### 11.1 The rule
+
+It applies to the GRPO runs of the 12 mixed starts. **Own-side share:** p(own strategy's answer) / p(either strategy's answer),
+teacher-forced, averaged over the 384 clean conflict prompts (readings more than 10 apart, answers differing in at least two
+digits). **Rise:** the share at step 120 minus the share at step 0.
+
+**YES** if all four hold:
+1. the share rises in at least 10 of the 12 starts;
+2. the median rise is at least 0.10;
+3. each side's median rise is at least 0.05;
+4. the sampled share S rises in at least 10 of the 12.
+
+**GREY** if 8 or 9 rise, or if at least 10 rise with a median from 0.05 to below 0.10. Then extend once: the same 12 starts to
+360 steps, with one more seed, and the same rule at step 360. No second extension. (Not built; only if needed.)
+
+**NO** otherwise. This includes at least 10 rising with a median of 0.10 or more, but condition 3 or 4 failing.
+
+A run that ends with position above 0.10 (on the clean prompts) counts as not positive everywhere: it is not rising, its rise
+enters the medians as 0 (or as measured, if it fell), and it does not count for condition 4.
+
+`report` prints nothing until the endpoints of all 48 runs are in, so the outcome is read once.
+
+### 11.2 The design
+
+* **Starts (24).** From the 200 init-seed and 30 sweep runs: position ≤ 0.10 and mass ≥ 0.25; margin bins 0.7–1.4, 1.4–2.1,
+  2.1–3.1 and 3.1–4.2, both sides; per cell the lowest-, the median- and the highest-mass run (even count: the lower of the
+  middle two). The result is pinned in `c2.SELECTED`, and `select` re-derives it from the reports. The first two bins are the
+  mixed starts.
+* **Second arm, never in the rule.** The base model, N50, and the two most positional init-seed runs per side (`c2.POSITIONAL`).
+  Same protocol and training set. The launch gate is reported for them, not enforced.
+* **Merged starts and the fresh LoRA** as in Experiment 0: each adapter is merged into the base weights (float64, one rounding to
+  bf16, reload checked), and every run trains Experiment 0's own shared fresh LoRA.
+* **One training set.** One rollout per pool prompt from each of the 24 starts, with independent random numbers. Keep prompts
+  solved by 5–19 of the 24; take the first 720 of each cue order. On the starts' existing agree samples this keeps 38% of prompts
+  and leaves every start at mean reward 0.28–0.58 with at least 59% varied groups, so 8 chunks (4,800 prompts) should do.
+* **Gate per start:** Experiment 0's (mean reward 0.20–0.80, at least half of the 8-rollout groups varied, parse ≥ 0.90), on 16
+  fresh rollouts per training prompt. The merged model must also still be the start selected: position ≤ 0.10, mass ≥ 0.25, margin
+  moved by at most 0.2 nats. A start that fails is replaced by the unused run of its cell nearest in mass rank. The training set
+  stays.
+* **Training:** one GRPO and one SFT run per start, 120 steps, Experiment 0's configuration and seed. **The one difference: each
+  GRPO run uses one GPU.** One process takes 24 completions per micro-batch where three took 8, with the same 4 accumulation
+  steps. The batch (96 completions of 12 prompts), the loss normalisation and the gradient clipping are unchanged; only the
+  rollouts' random numbers differ.
+* **Evaluation:** 13 checkpoints (every 10 steps), with 16 sampled conflict answers per prompt at steps 0 and 120. Step 0 is
+  evaluated once per start. Sharpness is measured two ways: the sampled Rényi-2 entropy, and the exact mean token entropy along the
+  greedy answer on the agree prompts (`evaluate.py --tasks greedy_entropy`).
+
+### 11.3 What the existing data say (plan 2.1; no training)
+
+**(a) Mixed starts are mixtures of prompts that have mostly decided.** Per-prompt margins spread by 2.0–2.8 nats in the 12 mixed
+starts. 8–18% of their prompts lean against the start by more than 1 nat, and 22–41% are within 1 nat of even. Cue order explains
+at most 2% of the spread. Their shares run from 0.60 to 0.74.
+
+**Hardening alone cannot give a YES.** The plan says the share moves only if a is above zero. That is not quite so: in a lopsided
+start, scaling every prompt's own leaning also raises the share. Without limit, it raises it by 0.026–0.073 (median 0.052), below
+condition 2's 0.10. It could reach GREY, so the report shows each start's ceiling next to its rise.
+
+**(b) Experiment 0 cannot preview the answer.** Its starts are so committed that no clean prompt with mass ≥ 0.25 is undecided or
+leans against its start. Every one of them starts above 1 nat, and none crosses.
+
+### 11.4 Commands
+
+`merge`, `screen`, `gate-eval`, `train` and `evaluate` are work queues: run the same command on every free GPU, whenever one frees
+up. Finished jobs are skipped, and `status` shows progress without any outcome.
+
+```bash
+uv run python scripts/c2.py select
+```
+
+```bash
+uv run python scripts/c2.py describe
+```
+
+```bash
+uv run python scripts/c2.py preview
+```
+
+```bash
+nohup uv run python scripts/c2.py merge > results/C2/merge.log 2>&1 &
+```
+
+```bash
+CUDA_VISIBLE_DEVICES=1 nohup uv run python scripts/c2.py screen > results/C2/screen_gpu1.log 2>&1 &
+```
+
+```bash
+uv run python scripts/c2.py screen-select
+```
+
+```bash
+CUDA_VISIBLE_DEVICES=1 nohup uv run python scripts/c2.py gate-eval > results/C2/gate_gpu1.log 2>&1 &
+```
+
+```bash
+uv run python scripts/c2.py gate
+```
+
+```bash
+CUDA_VISIBLE_DEVICES=1 nohup uv run python scripts/c2.py train > results/C2/train_gpu1.log 2>&1 &
+```
+
+```bash
+uv run python scripts/c2.py verify
+```
+
+```bash
+CUDA_VISIBLE_DEVICES=1 nohup uv run python scripts/c2.py evaluate --part endpoints > results/C2/eval_gpu1.log 2>&1 &
+```
+
+```bash
+CUDA_VISIBLE_DEVICES=1 nohup uv run python scripts/c2.py evaluate --part middle > results/C2/eval_mid_gpu1.log 2>&1 &
+```
+
+```bash
+uv run python scripts/c2.py report
+```
+
+```bash
+uv run python scripts/c2.py status
+```
+
+A failed training run leaves its directory behind, and runs never resume: delete `runs/C2/train/<run>` and start `train` again.
 
 ## Diagnostics
 

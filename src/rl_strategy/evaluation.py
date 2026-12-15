@@ -393,3 +393,35 @@ def task_drift(model, tokenizer, agree_rows, *, device, batch_size):
             items.append(item)
             records.append({"task": "drift", "id": agree_rows[start + i]["id"], **item})
     return summarize_drift(items), records
+
+
+@torch.inference_mode()
+def task_greedy_entropy(model, tokenizer, agree_rows, *, device, batch_prompts):
+    """An exact, sample-free sharpness measure (README 11): on the UNFILTERED agree prompts, decode the greedy answer and
+    take the entropy of the full next-token distribution (T = 1, no truncation) at every token of it, the closing EOS
+    included. Per prompt the mean over its tokens; the summary is the mean over prompts."""
+    eos = eos_token_ids(model, tokenizer)
+    gen_cfg = GenerationConfig(
+        max_new_tokens=config.MAX_COMPLETION_TOKENS, do_sample=False, temperature=1.0, top_p=1.0, top_k=0, min_p=None,
+        repetition_penalty=1.0, pad_token_id=tokenizer.pad_token_id, bos_token_id=tokenizer.bos_token_id,
+        eos_token_id=eos, cache_implementation=None, disable_compile=True, output_logits=True,
+        return_dict_in_generate=True,
+    )
+    p_ids = prompt_token_ids(tokenizer, [r["prompt"] for r in agree_rows])
+    records = []
+    for start in range(0, len(p_ids), batch_prompts):
+        rows = agree_rows[start:start + batch_prompts]
+        input_ids, mask = _pad(p_ids[start:start + batch_prompts], tokenizer.pad_token_id, "left")
+        out = model.generate(input_ids=input_ids.to(device), attention_mask=mask.to(device), generation_config=gen_cfg)
+        tokens = out.sequences[:, input_ids.shape[1]:].tolist()
+        per_step = []
+        for logits in out.logits:
+            lp = torch.log_softmax(logits.float(), dim=-1)
+            per_step.append((-(lp.exp() * lp).sum(-1)).tolist())
+        for i, (row, ids) in enumerate(zip(rows, tokens)):
+            n = next((k + 1 for k, t in enumerate(ids) if t in eos), len(ids))
+            parsed = parse_answer(tokenizer.decode(ids[:n], skip_special_tokens=True))
+            records.append({"task": "greedy_entropy", "id": row["id"], "entropy": sum(per_step[k][i] for k in range(n)) / n,
+                            "ntok": n, "parsed": parsed, "correct": parsed == row["target"]})
+    return {"n": len(records), "mean_token_entropy": sum(r["entropy"] for r in records) / len(records),
+            "greedy_accuracy": sum(r["correct"] for r in records) / len(records)}, records

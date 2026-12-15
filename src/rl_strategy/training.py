@@ -5,7 +5,8 @@ shared fresh LoRA (runs/<d>/starts/lora_init): the init is checked byte-identica
 optimiser state is always fresh (runs never resume), and an output dir that already holds checkpoints is refused.
 Each run records its purpose: "main" (the experiment), "lr_calibration" (README section 5b: short, strategy-blind,
 never part of the analysis), "lr_matched" (an SFT control at GRPO's LR, optimisation-matched), "rollout_seed" (GRPO,
-README section 9) or "sft_seed" (the SFT control with its prompts in another order, README 10.8).
+README section 9), "sft_seed" (the SFT control with its prompts in another order, README 10.8) or "c2" (the yes/no
+check, README 11: GRPO there runs on one GPU with the same 96-completion batch and the same update).
 
 All optimiser settings are passed explicitly (SFTConfig and GRPOConfig have different defaults).
 
@@ -107,7 +108,7 @@ def sft_warm_config(output_dir: str, *, max_steps: int = config.WARM_STEPS, cpu:
     )
 
 
-PURPOSES = ("main", "lr_calibration", "lr_matched", "rollout_seed", "sft_seed")
+PURPOSES = ("main", "lr_calibration", "lr_matched", "rollout_seed", "sft_seed", "c2")
 
 
 def lr_calibration_dir(difficulty: str, method: str, lr: float) -> str:
@@ -250,10 +251,11 @@ def sft_control_config(output_dir: str, *, n_procs: int = 1, max_steps: int = co
 
 
 def grpo_config(output_dir: str, *, max_steps: int = config.GRPO_STEPS, lr: float = config.GRPO_LR,
-                cpu: bool = False, seed: int = config.SEED) -> GRPOConfig:
+                cpu: bool = False, seed: int = config.SEED,
+                per_device_batch: int = config.GRPO_PER_DEVICE_BATCH) -> GRPOConfig:
     return GRPOConfig(
         **_shared_args(output_dir, max_steps=max_steps, lr=lr, cpu=cpu, seed=seed),
-        per_device_train_batch_size=config.GRPO_PER_DEVICE_BATCH,
+        per_device_train_batch_size=per_device_batch,
         gradient_accumulation_steps=config.GRPO_GRAD_ACCUM,
         num_generations=config.NUM_GENERATIONS,
         max_completion_length=config.MAX_COMPLETION_TOKENS,
@@ -419,11 +421,23 @@ def train_sft_control(start_model: str, init_adapter: str, dataset_path: str, ou
 def train_grpo(start_model: str, init_adapter: str, dataset_path: str, output_dir: str, *,
                tokenizer_id: str = config.MODEL_ID, max_steps: int = config.GRPO_STEPS, lr: float = config.GRPO_LR,
                purpose: str = "main", cpu: bool = False, require_full_world: bool = True,
-               rollout_seed: int | None = None,
+               rollout_seed: int | None = None, single_gpu: bool = False,
                expected_start_sha256: str | None = None, expected_init_sha256: str | None = None) -> str:
-    """rollout_seed s (purpose "rollout_seed" only): train with seed ROLLOUT_SEED_BASE + s instead of SEED."""
+    """rollout_seed s (purpose "rollout_seed" only): train with seed ROLLOUT_SEED_BASE + s instead of SEED.
+
+    single_gpu: one process takes the NUM_GPUS processes' share of every micro-batch (24 completions instead of 8) and
+    keeps GRPO_GRAD_ACCUM. The generation batch is the same 96 completions of 12 prompts, and the dapo loss (a sum over
+    micro-batches divided by the batch's token count and the accumulation steps) is the same, so the update and its clipping
+    are too. Raising the accumulation instead would shrink the gradient threefold. Only the rollouts' random numbers
+    differ from the three-process layout."""
     n = world_size()
     _check_purpose(purpose)
+    if single_gpu:
+        if n != 1 or torch.cuda.device_count() > 1:
+            raise RuntimeError(f"a single-GPU run needs one process that sees one GPU (world {n}, "
+                               f"{torch.cuda.device_count()} visible): set CUDA_VISIBLE_DEVICES")
+        require_full_world = False
+    per_device = config.GRPO_PER_DEVICE_BATCH * (config.NUM_GPUS if single_gpu else 1)
     if purpose in ("lr_matched", "sft_seed"):
         raise ValueError(f"{purpose} is an SFT-control purpose")
     if (purpose == "rollout_seed") != (rollout_seed is not None):
@@ -440,7 +454,7 @@ def train_grpo(start_model: str, init_adapter: str, dataset_path: str, output_di
     save_steps = checkpoint_steps(max_steps)
     trainer = GRPOTrainer(
         model=_load_policy(start_model, init_adapter, cpu),
-        args=grpo_config(output_dir, max_steps=max_steps, lr=lr, cpu=cpu, seed=seed),
+        args=grpo_config(output_dir, max_steps=max_steps, lr=lr, cpu=cpu, seed=seed, per_device_batch=per_device),
         reward_funcs=logged_correctness_reward(PromptLog(output_dir)),
         train_dataset=dataset,
         processing_class=_tokenizer(tokenizer_id),
@@ -451,7 +465,8 @@ def train_grpo(start_model: str, init_adapter: str, dataset_path: str, output_di
     _write_meta(output_dir, kind="grpo", model_id=tokenizer_id, **start, start_adapter=start["lora_init"],
                 lora_init_loaded_sha256=loaded, optimizer_state="fresh", dataset=dataset_path,
                 dataset_sha256=sha256_file(dataset_path), max_steps=max_steps, lr=lr, save_steps=save_steps,
-                purpose=purpose, world_size=n, seed=seed, rollout_seed=rollout_seed)
+                purpose=purpose, world_size=n, seed=seed, rollout_seed=rollout_seed, per_device_batch=per_device,
+                grad_accum=config.GRPO_GRAD_ACCUM)
     trainer.train()
     final = os.path.join(output_dir, "final")
     trainer.save_model(final)

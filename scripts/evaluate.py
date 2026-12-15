@@ -68,13 +68,14 @@ from rl_strategy.evaluation import (
     task_conflict,
     task_distractor,
     task_drift,
+    task_greedy_entropy,
     task_logprob,
     task_reward,
 )
 from rl_strategy.provenance import git_state, now_iso, package_versions, read_json, sha256_file, write_json
 from rl_strategy.starts import adapter_base, identity, identity_matches, is_full_model, load_rl_starts
 
-TASKS = ("conflict", "agree", "logprob", "train_reward", "drift", "distractor", "reward")
+TASKS = ("conflict", "agree", "logprob", "train_reward", "drift", "greedy_entropy", "distractor", "reward")
 STRATEGY_TASKS = ("conflict", "logprob", "distractor")  # never run on LR-calibration runs
 # data/<d>/ files each task reads; their hashes decide whether an existing output is still valid
 TASK_FILES = {
@@ -83,6 +84,7 @@ TASK_FILES = {
     "logprob": ("conflict_eval.jsonl", "agree_eval.jsonl"),
     "train_reward": (FILTERED_FILE,),
     "drift": ("agree_eval.jsonl",),
+    "greedy_entropy": ("agree_eval.jsonl",),
     "distractor": ("conflict_eval.jsonl",),
 }
 # the settings key each sampled task records, and the record "task" names each task writes
@@ -230,7 +232,7 @@ def p3_variant_models(variants):
 
 
 P3_RUN_PHASES = ("P3_basin", "P3_tradeoff")
-MIRRORED_PHASES = (*P3_RUN_PHASES, "E0_sft_seeds")  # --run-dir runs/<phase>/... -> results/<phase>/...
+MIRRORED_PHASES = (*P3_RUN_PHASES, "E0_sft_seeds", "C2")  # --run-dir runs/<phase>/... -> results/<phase>/...
 
 
 def p3_runs_models(dirs):
@@ -253,7 +255,8 @@ def p3_runs_models(dirs):
 
 def run_out_dir(difficulty, run_dir, meta):
     """results/<d>/runs/<run>, or results/<d>/lrcal/<run> for an LR calibration run; a run under runs/P3_basin or
-    runs/P3_tradeoff (Part C) or runs/E0_sft_seeds (README 10.8) goes to its mirror under results/."""
+    runs/P3_tradeoff (Part C), runs/E0_sft_seeds (README 10.8) or runs/C2 (README 11) goes to its mirror under
+    results/."""
     parts = os.path.normpath(run_dir).split(os.sep)
     if len(parts) >= 3 and parts[0] == "runs" and parts[1] in MIRRORED_PHASES:
         return os.path.join("results", *parts[1:])
@@ -291,6 +294,7 @@ def main():
     parser.add_argument("--p3-runs", nargs="+", default=[],
                         help="every finished run in these dirs, e.g. runs/P3_basin/sweep (-> results/P3_basin/sweep)")
     parser.add_argument("--run-dir", nargs="+", default=[], help="one or more training run dirs")
+    parser.add_argument("--steps", nargs="+", type=int, help="with --run-dir: only these checkpoints (0 = the start)")
     parser.add_argument("--tasks", nargs="+", choices=TASKS, required=True)
     parser.add_argument("--reward-difficulties", nargs="+", default=list(config.DIFFICULTIES),
                         choices=list(config.DIFFICULTIES))
@@ -351,6 +355,11 @@ def main():
         models += [(name, base, path, {"out_dir": out}) for name, base, path, out in p3_runs_models(args.p3_runs)]
     for run_dir in args.run_dir:
         run_models, start_adapter, run_meta = expand_run_dir(run_dir)
+        if args.steps is not None:
+            wanted = {f"step_{s}" for s in args.steps}
+            if wanted - {m[0] for m in run_models}:
+                parser.error(f"{run_dir} has no checkpoint for {sorted(wanted - {m[0] for m in run_models})}")
+            run_models = [m for m in run_models if m[0] in wanted]
         if run_meta.get("purpose") == "lr_calibration" and set(STRATEGY_TASKS) & set(args.tasks):
             parser.error(f"{run_dir} is an LR calibration run: it is strategy-blind, evaluate it with "
                          "--tasks agree train_reward drift only (README section 5b)")
@@ -373,7 +382,7 @@ def main():
         data_hashes = {f: sha256_file(os.path.join(data_dir, f)) for f in files}
         if {"conflict", "logprob", "distractor"} & needs_difficulty:
             data["conflict"] = read_jsonl(os.path.join(data_dir, "conflict_eval.jsonl"))
-        if {"agree", "logprob", "drift"} & needs_difficulty:
+        if {"agree", "logprob", "drift", "greedy_entropy"} & needs_difficulty:
             data["agree"] = read_jsonl(os.path.join(data_dir, "agree_eval.jsonl"))
         if "train_reward" in needs_difficulty:
             data["train_reward"] = read_jsonl(os.path.join(data_dir, FILTERED_FILE))
@@ -459,6 +468,11 @@ def main():
             if "drift" in args.tasks:
                 s, r = task_drift(model, tok, data["agree"], device=args.device, batch_size=args.logprob_batch)
                 summary["tasks"]["drift"] = s
+                records += r
+            if "greedy_entropy" in args.tasks:
+                s, r = task_greedy_entropy(model, tok, data["agree"], device=args.device,
+                                           batch_prompts=args.batch_prompts)
+                summary["tasks"]["greedy_entropy"] = s
                 records += r
             if "distractor" in args.tasks:
                 s, r = task_distractor(model, tok, data["conflict"], device=args.device,
