@@ -499,8 +499,25 @@ def cmd_report_seeds(args, parser):
             cells.append(f"{g['n']:>2} " + (f"{g['margin']:+5.2f} {g['q_hat']:.3f} {g['mass']:.3f} "
                                              f"{g['position']:.3f} {f(g['agree'])}" if g["n"] else " " * 29))
         print(f"{n:<6}  " + "   |   ".join(cells))
+    humps = {n: basin.two_humps([runs[r]["readout"] for r in (basin.seed_run_name(n, kind, k) for k in seeds)
+                                 if r in runs]) for n in summaries}
+    verdicts = {side: basin.hump_verdict({n: h for n, h in humps.items() if n[0] == side}) for side in ("A", "B")}
+    print(f"\ntwo-hump rule (README 10.6): a gap >= {basin.HUMP_MIN_GAP:g} nat with >= {basin.HUMP_MIN_SIDE} runs on "
+          f"each side, at >= {basin.HUMP_MIN_LEVELS} levels of a side"
+          + ("; PARTIAL, not a verdict" if missing else ""))
+    print("start   widest gap   below / above   below: mixed / positional   meets it")
+    for n, h in humps.items():
+        if h["gap"] is None:
+            print(f"{n:<6}  too few runs")
+            continue
+        print(f"{n:<6}  {h['gap']:>10.2f}   {h['lower']['n']:>5} / {h['upper']['n']:<5}   "
+              f"{h['lower']['mixed']:>11} / {h['lower']['positional']:<10}   {'yes' if h['two_humps'] else 'no'}")
+    for side, v in verdicts.items():
+        print(f"side {side}: " + (f"TWO HUMPS at {v['lower_kinds']}" if v["shown"] else
+                                  f"two humps NOT SHOWN (levels that meet it: {v['levels'] or 'none'})"))
     report = {"created": now_iso(), "git": git_state(), "kind": kind, "seeds": seeds, "names": names,
-              "rule": rule_text(), "missing": missing, "summaries": summaries,
+              "rule": rule_text(), "missing": missing, "summaries": summaries, "humps": humps,
+              "hump_verdicts": verdicts,
               "reference": {n: (r["readout"] if r else None) for n, r in reference.items()},
               "readouts": {r: run["readout"] for r, run in runs.items()},
               "probe": {r: run["probe"] for r, run in runs.items()}}

@@ -144,6 +144,38 @@ def wilson(x: int, n: int, z: float = 1.96) -> tuple[float, float]:
     return max(0.0, centre - half), min(1.0, centre + half)
 
 
+# The two-hump rule (README 10.6, fixed 2026-12-15 before any B1 outcome was read). P(commit) near 1/2 is not evidence
+# of two solution modes: one hump sitting on the 2-nat cutoff gives the same.
+HUMP_MIN_GAP = 1.0  # nats: the empty gap in a level's sorted final oriented margins
+HUMP_MIN_SIDE = 4  # runs on each side of it
+HUMP_MIN_LEVELS = 2  # levels of a side that must show one
+
+
+def two_humps(rows: list[dict]) -> dict:
+    """One level's readouts (oriented_margin, q_hat_pos) -> its widest gap that leaves at least HUMP_MIN_SIDE runs on
+    each side, whether that meets the rule, and what the lower group is: 'mixed' if most of its runs have position at
+    or under COMMIT_MAX_POSITION, else 'positional'."""
+    rows = sorted(rows, key=lambda r: r["oriented_margin"])
+    m = [r["oriented_margin"] for r in rows]
+    cuts = range(HUMP_MIN_SIDE, len(m) - HUMP_MIN_SIDE + 1)
+    if not cuts:
+        return {"two_humps": False, "gap": None, "lower": None, "upper": None, "lower_kind": None}
+    cut = max(cuts, key=lambda i: m[i] - m[i - 1])
+    clean = sum(r["q_hat_pos"] <= COMMIT_MAX_POSITION for r in rows[:cut])
+    return {"two_humps": m[cut] - m[cut - 1] >= HUMP_MIN_GAP, "gap": m[cut] - m[cut - 1],
+            "lower": {"n": cut, "max": m[cut - 1], "mixed": clean, "positional": cut - clean},
+            "upper": {"n": len(m) - cut, "min": m[cut]},
+            "lower_kind": "mixed" if 2 * clean > cut else "positional"}
+
+
+def hump_verdict(levels: dict[str, dict]) -> dict:
+    """One side's levels (start name -> two_humps) -> the verdict of the rule. Not meeting it means "not shown": broad
+    humps can be missed at 20 runs per level."""
+    hits = [n for n, h in levels.items() if h["two_humps"]]
+    return {"shown": len(hits) >= HUMP_MIN_LEVELS, "levels": hits,
+            "lower_kinds": {n: levels[n]["lower_kind"] for n in hits}}
+
+
 def permuted_pairs(rows: list[dict], seed: int) -> list[dict]:
     """The twin file with its order-twin pairs (adjacent rows) shuffled as units by `seed`. Twins stay adjacent, so
     every batch of 8 is still 4 twin pairs and order-balanced; both passes use the permuted order."""

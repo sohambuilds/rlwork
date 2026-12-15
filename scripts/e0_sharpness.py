@@ -165,10 +165,12 @@ def summary(s):
     }
 
 
-def collect_run(run, steps, frozen, frozen_data, ids):
+def collect_run(run, steps, frozen, frozen_data, ids, root=os.path.join("results", DIFFICULTY, "runs")):
+    """The table rows of one run's evaluations under root; frozen.path checks every file before it is read. ids: the
+    prompts every run must have been evaluated on (filled from the first checkpoint read)."""
     out = {}
     for step in steps:
-        base = os.path.join("results", DIFFICULTY, "runs", run, f"step_{step}")
+        base = os.path.join(root, run, f"step_{step}")
         s = read_json(frozen.path(base + ".json"))
         if s["step"] != step:
             raise SystemExit(f"{base}.json records step {s['step']}")

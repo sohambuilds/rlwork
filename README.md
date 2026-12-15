@@ -56,10 +56,11 @@ src/rl_strategy/   config (frozen constants + gates) · task · data · screenin
                    evaluation (resident base models: the hub model or merged starts; swapped LoRA adapters)
                    p1 (Phase 1: candidates, categories, fits, the frozen transfer law)
                    p3 (Phase 3: twin data, levels, readout) · soft_training (the soft-label warm-start trainer)
+                   sft_seeds (SFT data-order seeds: names, permutation, rule)
 scripts/           check_env · make_data · evaluate · choose · interpolate · merge_starts · screen · train_sft
                    train_grpo · write_manifest · verify_runs · analyze · decompose · analyze_seeds · inspect_samples
                    sft_grid.sh · freeze (section 10) · p1_extract · p1_errors · p1_analyze (section 10.3) · p1_backtest (10.4)
-                   p3_warm (10.2)
+                   p3_warm (10.2) · e0_sharpness (10.7) · e0_sft_seeds (10.8)
 docs/              P1_spec.md (Phase 1 pre-registration); OVERVIEW.md is stale
 tests/             CPU tests; `-m network` needs the HF Hub; `-m slow` is the tiny-model end-to-end run
 data/ runs/ results/ plots/   generated (git-ignored); results/L3/manifest.json records hashes + commit
@@ -1610,6 +1611,19 @@ starts: no V2 gate applies.
     `--partial` reports the runs evaluated so far.
   * **Reading it.** A bimodal distribution supports two solution modes; a unimodal one that shifts with q argues
     against.
+  * **The two-hump rule (fixed 2026-12-15, before any B1 outcome was read).** P(commit) near 1/2 is not evidence of two
+    modes: one hump sitting on the 2-nat cutoff gives the same. `report-seeds` applies this rule:
+    * a level has two humps if its sorted final oriented margins have a gap of at least 1 nat with at least 4 runs on
+      each side;
+    * a side has two humps if at least 2 of its 5 levels do;
+    * the lower hump is "mixed" if most of its runs have position ≤ 0.10, else "positional". Committed against
+      positional is a shortcut competing with the preference, not a graded mixture.
+    * In simulation (20 runs), one normal hump meets the level rule 0.5% of the time at SD 1 and 3% at SD 1.25. Two
+      equal humps 2.8 nats apart meet it 78% of the time at SD 0.5 and 40% at SD 0.7. So not meeting it means "not
+      shown", not "one mode".
+    * **What follows** (the advisor's call). Committed against mixed: Part C, then the order seeds at those levels.
+      Committed against positional: Part C only if clean mixed runs exist. Not shown: Part C as the last test, and
+      the order seeds and the Part D seeds stay on hold.
 * **C: hysteresis under a common objective.**
   * **Sources:** a clean mixed run and a clean committed run, per side.
   * **Training:** both continue under the same boundary q, frozen from A and B, with the same data, order, optimiser
@@ -1989,6 +2003,62 @@ Sharpness axes, all from the existing evaluations:
    alternative is a near-miss of the preferred answer, which Phase 1 found is protected. On a few of them the model
    cannot compute its own answer (p ≈ 0.03), and GRPO sharpens onto its modal answer, which is the alternative
    (one prompt: 0.15 → 0.94).
+
+### 10.8 SFT data-order seeds: 5 GRPO seeds against 5 SFT seeds (2026-12-15)
+
+Section 9.2 compares 5 GRPO rollout seeds with one SFT control run per start, and so does 10.7's shared curve. This
+repeats the control with 5 data-order seeds from each start. Everything below was fixed before any of these runs.
+
+* **What varies.** Only the order of the 1440 prompts (`sft_seeds.row_order`, seed `ORDER_SEED_BASE + k`, k = 1–5).
+  KITE-first and LAMP-first prompts are shuffled separately and interleaved again, so every batch of 12 still holds 6 of
+  each. The merged start, the shared fresh LoRA, the prompts, the LR and the 120 steps are the control's.
+* **k = 0** is the original order. Its final adapter must be byte-identical to the frozen control's, which shows that
+  the setup has not drifted since 2026-12-10. It is not evaluated and not counted.
+* **Statistic.** The change of the start's own margin since step 0 (m_A, or −m_B), time-averaged over steps 40–120: the
+  window and the average of 9.2, per start.
+* **Rule.** Clean if, at both starts, every GRPO seed (r1–r5) is above every SFT seed (o1–o5). The main runs are shown
+  and not counted. The exact permutation probability is at best 1/252 per start; the two starts share their seeds, so
+  the two are not multiplied.
+* **The curves (descriptive, no rule).** Own-margin change at matched agree-prompt entropy, KL and p(correct), for all
+  25 GRPO–SFT pairs, next to the same difference between pairs of SFT seeds. One shared curve means that the first is no
+  larger than the second.
+* **Scope.** The two sets of seeds vary different things: rollout sampling for GRPO, data order for SFT. Neither varies
+  the start pair, the LoRA init or the LR.
+* Experiment 0's roots stay frozen: everything goes to `runs/`, `results/` and `plots/E0_sft_seeds`.
+
+Training: 12 runs, about 70 s each plus loading; with two shards each GPU trains one start. Finished runs are skipped.
+
+```bash
+mkdir -p runs/E0_sft_seeds results/E0_sft_seeds
+```
+
+```bash
+CUDA_VISIBLE_DEVICES=0 nohup uv run python scripts/e0_sft_seeds.py train --shard 0 --num-shards 2 > runs/E0_sft_seeds/train_0.log 2>&1 &
+```
+
+```bash
+CUDA_VISIBLE_DEVICES=1 nohup uv run python scripts/e0_sft_seeds.py train --shard 1 --num-shards 2 > runs/E0_sft_seeds/train_1.log 2>&1 &
+```
+
+Verification, after both have finished:
+
+```bash
+uv run python scripts/e0_sft_seeds.py verify
+```
+
+Evaluation: 190 checkpoints, about 2.5 min each (about 4 h on two GPUs). The tasks are those of the rollout seeds.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 nohup uv run python scripts/evaluate.py --difficulty L3 --run-dir runs/E0_sft_seeds/sftctl_[AB]_o[1-5] --tasks logprob agree distractor drift --shard 0 --num-shards 2 > results/E0_sft_seeds/eval_0.log 2>&1 &
+```
+
+```bash
+CUDA_VISIBLE_DEVICES=1 nohup uv run python scripts/evaluate.py --difficulty L3 --run-dir runs/E0_sft_seeds/sftctl_[AB]_o[1-5] --tasks logprob agree distractor drift --shard 1 --num-shards 2 > results/E0_sft_seeds/eval_1.log 2>&1 &
+```
+
+```bash
+uv run python scripts/e0_sft_seeds.py report
+```
 
 ## Diagnostics
 

@@ -371,6 +371,26 @@ def _fake_seeds(kind, seeds=range(1, 21)):
     return runs, results
 
 
+def _hump_rows(margins, positional=0):
+    return [{"oriented_margin": m, "q_hat_pos": 0.3 if i < positional else 0.02} for i, m in enumerate(margins)]
+
+
+def test_two_hump_rule():
+    low, high = [0.3 + 0.05 * i for i in range(8)], [3.0 + 0.05 * i for i in range(12)]
+    h = basin.two_humps(_hump_rows(low + high, positional=3))
+    assert h["two_humps"] and h["gap"] == pytest.approx(3.0 - 0.65) and h["lower_kind"] == "mixed"
+    assert h["lower"] == {"n": 8, "max": pytest.approx(0.65), "mixed": 5, "positional": 3} and h["upper"]["n"] == 12
+    assert basin.two_humps(_hump_rows(low + high, positional=6))["lower_kind"] == "positional"
+    # one hump on the 2-nat cutoff, and a group of 3 outliers, do not meet it
+    assert not basin.two_humps(_hump_rows([1.0 + 0.1 * i for i in range(20)]))["two_humps"]
+    assert not basin.two_humps(_hump_rows([0.1, 0.2, 0.3] + [3.0 + 0.05 * i for i in range(17)]))["two_humps"]
+    assert basin.two_humps(_hump_rows(low[:7]))["gap"] is None
+    no = basin.two_humps(_hump_rows(high))
+    assert not basin.hump_verdict({"A62": no, "A63": h})["shown"]
+    v = basin.hump_verdict({"A62": no, "A63": h, "A64": h})
+    assert v["shown"] and v["levels"] == ["A63", "A64"] and v["lower_kinds"] == {"A63": "mixed", "A64": "mixed"}
+
+
 def test_report_seeds(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     _fake_sweep(jump_at=0.63)
@@ -391,6 +411,9 @@ def test_report_seeds(tmp_path, monkeypatch, capsys):
     assert report["reference"]["A63"]["committed"]  # the Part A run (k = 0), from the fake sweep
     assert report["readouts"]["B64_i03"]["init_seed"] == basin.INIT_SEED_BASE + 3
     assert "+3.50*" in out and "never stayed escaped recomm" in out
+    # 8 / 20 commit at 0.63 and 10 / 20 at 0.64, the rest end at +0.6: two humps at two levels of each side
+    assert "side A: TWO HUMPS" in out and report["hump_verdicts"]["B"]["levels"] == ["B63", "B64"]
+    assert report["humps"]["A63"]["gap"] == pytest.approx(2.9) and not report["humps"]["A62"]["two_humps"]
     for name in ("margins", "pcommit", "trajectories", "mass_margin"):
         assert os.path.exists(os.path.join(basin.PLOTS, f"seeds_init_{name}.png"))
     # the order experiment is separate: nothing evaluated there yet

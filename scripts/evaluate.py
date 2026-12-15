@@ -230,6 +230,7 @@ def p3_variant_models(variants):
 
 
 P3_RUN_PHASES = ("P3_basin", "P3_tradeoff")
+MIRRORED_PHASES = (*P3_RUN_PHASES, "E0_sft_seeds")  # --run-dir runs/<phase>/... -> results/<phase>/...
 
 
 def p3_runs_models(dirs):
@@ -252,9 +253,9 @@ def p3_runs_models(dirs):
 
 def run_out_dir(difficulty, run_dir, meta):
     """results/<d>/runs/<run>, or results/<d>/lrcal/<run> for an LR calibration run; a run under runs/P3_basin or
-    runs/P3_tradeoff (Part C) goes to its mirror under results/."""
+    runs/P3_tradeoff (Part C) or runs/E0_sft_seeds (README 10.8) goes to its mirror under results/."""
     parts = os.path.normpath(run_dir).split(os.sep)
-    if len(parts) >= 3 and parts[0] == "runs" and parts[1] in P3_RUN_PHASES:
+    if len(parts) >= 3 and parts[0] == "runs" and parts[1] in MIRRORED_PHASES:
         return os.path.join("results", *parts[1:])
     kind = "lrcal" if meta.get("purpose") == "lr_calibration" else "runs"
     return os.path.join("results", difficulty or "misc", kind, os.path.basename(os.path.normpath(run_dir)))

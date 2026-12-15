@@ -4,7 +4,8 @@ GRPO and the SFT controls start from a MERGED start model (runs/<d>/starts/A|B, 
 shared fresh LoRA (runs/<d>/starts/lora_init): the init is checked byte-identical in memory before training, the
 optimiser state is always fresh (runs never resume), and an output dir that already holds checkpoints is refused.
 Each run records its purpose: "main" (the experiment), "lr_calibration" (README section 5b: short, strategy-blind,
-never part of the analysis) or "lr_matched" (an SFT control at GRPO's LR, optimisation-matched).
+never part of the analysis), "lr_matched" (an SFT control at GRPO's LR, optimisation-matched), "rollout_seed" (GRPO,
+README section 9) or "sft_seed" (the SFT control with its prompts in another order, README 10.8).
 
 All optimiser settings are passed explicitly (SFTConfig and GRPOConfig have different defaults).
 
@@ -106,7 +107,7 @@ def sft_warm_config(output_dir: str, *, max_steps: int = config.WARM_STEPS, cpu:
     )
 
 
-PURPOSES = ("main", "lr_calibration", "lr_matched", "rollout_seed")
+PURPOSES = ("main", "lr_calibration", "lr_matched", "rollout_seed", "sft_seed")
 
 
 def lr_calibration_dir(difficulty: str, method: str, lr: float) -> str:
@@ -373,13 +374,24 @@ def _check_purpose(purpose: str) -> None:
 def train_sft_control(start_model: str, init_adapter: str, dataset_path: str, output_dir: str, *, row_ids: list,
                       tokenizer_id: str = config.MODEL_ID, max_steps: int = config.CONTROL_STEPS,
                       lr: float = config.CONTROL_LR, purpose: str = "main", cpu: bool = False,
+                      row_order: list[int] | None = None, order_seed: int | None = None,
                       expected_start_sha256: str | None = None, expected_init_sha256: str | None = None) -> str:
-    """row_ids: the id of each row of dataset_path, for the per-step prompt log."""
+    """row_ids: the id of each row of dataset_path, for the per-step prompt log. row_order (purpose "sft_seed" only,
+    recorded with the order_seed that made it): train on the rows in this order instead of the file's."""
     n = world_size()
     _check_purpose(purpose)
+    if (row_order is None) != (order_seed is None) or (row_order is not None and purpose != "sft_seed"):
+        raise ValueError("row_order and order_seed go together, and only a run with purpose 'sft_seed' takes them")
+    if row_order is not None and sorted(row_order) != list(range(len(row_ids))):
+        raise ValueError("row_order is not a permutation of the training rows")
     _refuse_existing_checkpoints(output_dir)
     start = _check_start(start_model, init_adapter, expected_start_sha256, expected_init_sha256)
     dataset = load_dataset("json", data_files=dataset_path, split="train")
+    if row_order is not None:
+        if len(dataset) != len(row_ids):
+            raise RuntimeError(f"{len(row_ids)} row ids for {len(dataset)} training rows")
+        dataset = dataset.select(row_order)
+        row_ids = [row_ids[i] for i in row_order]
     save_steps = checkpoint_steps(max_steps)
     trainer = LoggedSFTTrainer(
         model=_load_policy(start_model, init_adapter, cpu),
@@ -395,7 +407,7 @@ def train_sft_control(start_model: str, init_adapter: str, dataset_path: str, ou
     _write_meta(output_dir, kind="sft_control", model_id=tokenizer_id, **start, start_adapter=start["lora_init"],
                 lora_init_loaded_sha256=loaded, optimizer_state="fresh", dataset=dataset_path,
                 dataset_sha256=sha256_file(dataset_path), max_steps=max_steps, lr=lr, save_steps=save_steps,
-                purpose=purpose, world_size=n)
+                purpose=purpose, world_size=n, order_seed=order_seed)
     trainer.train()
     final = os.path.join(output_dir, "final")
     trainer.save_model(final)
@@ -412,8 +424,8 @@ def train_grpo(start_model: str, init_adapter: str, dataset_path: str, output_di
     """rollout_seed s (purpose "rollout_seed" only): train with seed ROLLOUT_SEED_BASE + s instead of SEED."""
     n = world_size()
     _check_purpose(purpose)
-    if purpose == "lr_matched":
-        raise ValueError("lr_matched is an SFT-control purpose")
+    if purpose in ("lr_matched", "sft_seed"):
+        raise ValueError(f"{purpose} is an SFT-control purpose")
     if (purpose == "rollout_seed") != (rollout_seed is not None):
         raise ValueError("a rollout_seed run needs purpose 'rollout_seed', and only it takes a rollout seed")
     seed = config.SEED if rollout_seed is None else rollout_seed_value(rollout_seed)

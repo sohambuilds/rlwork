@@ -120,6 +120,31 @@ def test_pipeline_runs_end_to_end_on_cpu(tmp_path, monkeypatch):
                           row_ids=filtered_ids, tokenizer_id=TINY, max_steps=2, cpu=True,
                           expected_start_sha256=rl["A"]["weights_sha256"])
 
+    # SFT data-order seeds (README 10.8): the original order reproduces the control byte for byte, a permuted order is
+    # what the batches actually saw and ends at another adapter, and the order only goes with its purpose.
+    from rl_strategy import sft_seeds
+
+    def seed_run(name, **kw):
+        return train_sft_control(rl["B"]["model"], init, os.path.join(d, CONTROL_FILE), os.path.join("runs", name),
+                                 row_ids=filtered_ids, tokenizer_id=TINY, max_steps=2, cpu=True,
+                                 **{"purpose": sft_seeds.PURPOSE, **kw})
+
+    def weights_sha(run_dir):
+        return sha256_file(os.path.join(run_dir, "adapter_model.safetensors"))
+
+    seed = sft_seeds.order_seed(1)
+    order = sft_seeds.row_order([r["order"] for r in read_jsonl(os.path.join(d, FILTERED_FILE))], seed)
+    assert weights_sha(seed_run("o0")) == weights_sha(ctl)
+    assert weights_sha(seed_run("o1", row_order=order, order_seed=seed)) != weights_sha(ctl)
+    logged = read_jsonl(os.path.join("runs", "o1", "prompts_rank0.jsonl"))
+    k = config.PROMPTS_PER_STEP
+    assert [x["ids"] for x in logged] == [[filtered_ids[i] for i in order[s * k:(s + 1) * k]] for s in (0, 1)]
+    assert json.load(open(os.path.join("runs", "o1", "run_meta.json")))["order_seed"] == seed
+    with pytest.raises(ValueError, match="sft_seed"):
+        seed_run("o2", row_order=order, order_seed=seed, purpose="main")
+    with pytest.raises(ValueError, match="permutation"):
+        seed_run("o2", row_order=order[:-1], order_seed=seed)
+
     # What verify_runs.py checks: fresh state at train begin, the per-step prompt ids, the checkpoint schedule.
     # One CPU process: GRPO's generation batch is 8 x 4 completions = 4 prompts per step; the SFT control takes 12.
     per_step = {"grpo_A": 32 // config.NUM_GENERATIONS, "sftctl_B": config.PROMPTS_PER_STEP}
